@@ -20,7 +20,7 @@ pub use java::{
     parse_java_version_output,
 };
 pub use lock::{InstanceLock, InstanceLockError};
-pub use paths::{AppPaths, StorageError, write_atomic};
+pub use paths::{AppPaths, StorageError, normalize_local_path_input, write_atomic};
 pub use process::{ManagedProcess, ProcessControl};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

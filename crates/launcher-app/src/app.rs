@@ -24,7 +24,9 @@ use launcher_core::{
     LauncherServices, RunningGame, ThemePreference, VersionManifest, VersionSummary, save_accounts,
     save_instances, save_settings, split_arguments,
 };
-use launcher_platform::{AppPaths, CredentialStore, InstanceLock, PlatformInfo};
+use launcher_platform::{
+    AppPaths, CredentialStore, InstanceLock, PlatformInfo, normalize_local_path_input,
+};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 
@@ -164,6 +166,7 @@ pub struct LauncherApp {
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
     _version_search_subscription: Subscription,
+    _minecraft_root_subscription: Subscription,
     _app_lock: Option<InstanceLock>,
 }
 
@@ -204,16 +207,26 @@ impl LauncherApp {
                 }
             },
         );
+        let minecraft_root = text_input(
+            window,
+            cx,
+            "例如：D:/Minecraft/.minecraft",
+            &initial_minecraft_root,
+        );
+        let minecraft_root_subscription = cx.subscribe_in(
+            &minecraft_root,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let inputs = FormInputs {
             instance_name: text_input(window, cx, "例如：原版生存", ""),
             version_id: text_input(window, cx, "例如：1.21.4 或快照 ID", ""),
             version_search,
-            minecraft_root: text_input(
-                window,
-                cx,
-                "例如：D:/Minecraft/.minecraft",
-                &initial_minecraft_root,
-            ),
+            minecraft_root,
             memory: text_input(
                 window,
                 cx,
@@ -281,6 +294,7 @@ impl LauncherApp {
             event_tx,
             _event_task: event_task,
             _version_search_subscription: version_search_subscription,
+            _minecraft_root_subscription: minecraft_root_subscription,
             _app_lock: app_lock,
         }
     }
@@ -1083,9 +1097,10 @@ impl LauncherApp {
     }
 
     fn pick_minecraft_folder(&mut self, cx: &mut Context<Self>) {
-        let current = input_value(&self.inputs.minecraft_root, cx);
-        let start = PathBuf::from(current.trim());
-        let start = start.is_dir().then_some(start);
+        let current = normalize_local_path_input(&input_value(&self.inputs.minecraft_root, cx));
+        let start = (!current.is_empty())
+            .then(|| PathBuf::from(current))
+            .filter(|path| path.is_dir());
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             if let Some(path) =
@@ -2295,8 +2310,16 @@ impl LauncherApp {
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted_fg = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
         let border = cx.theme().border;
         let muted = cx.theme().muted;
+        let minecraft_root_hint = render_minecraft_root_hint(
+            &input_value(&self.inputs.minecraft_root, cx),
+            muted_fg,
+            success,
+            danger,
+        );
 
         let theme_buttons = h_flex()
             .gap_2()
@@ -2379,6 +2402,7 @@ impl LauncherApp {
                                     })),
                             ),
                     )
+                    .child(minecraft_root_hint)
                     .child(
                         div()
                             .text_xs()
@@ -2496,7 +2520,14 @@ impl LauncherApp {
         let muted_fg = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let primary_foreground = cx.theme().primary_foreground;
+        let success = cx.theme().success;
         let danger = cx.theme().danger;
+        let minecraft_root_hint = render_minecraft_root_hint(
+            &input_value(&self.inputs.minecraft_root, cx),
+            muted_fg,
+            success,
+            danger,
+        );
         let default_root = self
             .paths
             .default_game_root()
@@ -2552,7 +2583,8 @@ impl LauncherApp {
                 "Minecraft 位置",
                 &self.inputs.minecraft_root,
                 620.,
-            ));
+            ))
+            .child(minecraft_root_hint);
 
         if let Some(notice) = &self.notice {
             if notice.kind == NoticeKind::Error {
@@ -2714,11 +2746,11 @@ fn format_speed(bytes_per_second: u64) -> String {
 }
 
 fn normalize_minecraft_root(raw: &str) -> std::result::Result<PathBuf, String> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
         return Err("Minecraft 位置不能为空。".into());
     }
-    let path = PathBuf::from(trimmed);
+    let path = PathBuf::from(normalized);
     let absolute =
         std::path::absolute(&path).map_err(|error| format!("无法解析 Minecraft 位置：{error}"))?;
     std::fs::create_dir_all(&absolute)
@@ -2728,6 +2760,70 @@ fn normalize_minecraft_root(raw: &str) -> std::result::Result<PathBuf, String> {
     }
     Ok(absolute)
 }
+
+#[derive(Debug, Clone)]
+enum MinecraftRootPreview {
+    Empty,
+    MinecraftDirectory(PathBuf),
+    Directory(PathBuf),
+    Missing(PathBuf),
+    Invalid(String),
+}
+
+fn inspect_minecraft_root(raw: &str) -> MinecraftRootPreview {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return MinecraftRootPreview::Empty;
+    }
+    let absolute = match std::path::absolute(Path::new(&normalized)) {
+        Ok(path) => path,
+        Err(error) => return MinecraftRootPreview::Invalid(error.to_string()),
+    };
+    if !absolute.is_dir() {
+        return MinecraftRootPreview::Missing(absolute);
+    }
+    const MARKERS: [&str; 3] = ["versions", "libraries", "assets"];
+    if MARKERS.iter().any(|name| absolute.join(name).is_dir()) {
+        MinecraftRootPreview::MinecraftDirectory(absolute)
+    } else {
+        MinecraftRootPreview::Directory(absolute)
+    }
+}
+
+fn render_minecraft_root_hint(raw: &str, muted: Hsla, success: Hsla, danger: Hsla) -> AnyElement {
+    let (text, color) = match inspect_minecraft_root(raw) {
+        MinecraftRootPreview::Empty => (
+            "支持 D:/Ali/.minecraft 或 D:\\Ali\\.minecraft 格式，也可点击“选择文件夹…”。"
+                .to_owned(),
+            muted,
+        ),
+        MinecraftRootPreview::MinecraftDirectory(path) => (
+            format!("已识别本机 Minecraft 目录：{}", shorten_path(&path)),
+            success,
+        ),
+        MinecraftRootPreview::Directory(path) if path.join(".minecraft").is_dir() => (
+            format!(
+                "已识别本机目录：{}（直接使用当前目录，不会自动追加 .minecraft）",
+                shorten_path(&path)
+            ),
+            success,
+        ),
+        MinecraftRootPreview::Directory(path) => {
+            (format!("已识别本机目录：{}", shorten_path(&path)), success)
+        }
+        MinecraftRootPreview::Missing(path) => (
+            format!("目录尚不存在，保存时将创建：{}", shorten_path(&path)),
+            muted,
+        ),
+        MinecraftRootPreview::Invalid(error) => (format!("无法识别该路径：{error}"), danger),
+    };
+    div()
+        .text_xs()
+        .text_color(color)
+        .child(text)
+        .into_any_element()
+}
+
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_owned();

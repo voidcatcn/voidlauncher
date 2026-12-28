@@ -94,6 +94,71 @@ impl AppPaths {
     }
 }
 
+/// Normalize user-entered local directory text without touching the filesystem.
+///
+/// Windows accepts both slash styles, and full-width punctuation is easy to
+/// produce when a Chinese IME is active. Returning one native representation
+/// keeps validation, display and persisted settings consistent.
+pub fn normalize_local_path_input(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .chars()
+        .filter(|character| {
+            !matches!(
+                character,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+            )
+        })
+        .collect::<String>();
+    let cleaned = cleaned
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_owned();
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut windows_path = cleaned
+            .chars()
+            .map(|character| match character {
+                '\u{3000}' => ' ',
+                '\u{3002}' => '.',
+                '\u{ff01}'..='\u{ff5e}' => {
+                    char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+                }
+                _ => character,
+            })
+            .collect::<String>()
+            .replace('/', "\\");
+        if windows_path.as_bytes().first() == Some(&b'\\')
+            && windows_path.as_bytes().get(2) == Some(&b':')
+            && windows_path
+                .as_bytes()
+                .get(1)
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+        {
+            windows_path.remove(0);
+        }
+        if windows_path.len() >= 2
+            && windows_path.as_bytes()[1] == b':'
+            && windows_path.as_bytes()[0].is_ascii_lowercase()
+        {
+            let drive = (windows_path.as_bytes()[0] as char).to_ascii_uppercase();
+            windows_path.replace_range(0..1, &drive.to_string());
+        }
+        windows_path
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        cleaned
+    }
+}
+
 /// Write bytes to a sibling temporary file, flush them, and atomically replace
 /// the target where the platform supports replacement rename semantics.
 pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), StorageError> {
@@ -153,5 +218,21 @@ mod tests {
             write_atomic(&path, format!("value-{index}").as_bytes()).expect("atomic write");
         }
         assert_eq!(fs::read(&path).expect("read"), b"value-19");
+    }
+
+    #[test]
+    fn normalizes_windows_forward_slashes_and_full_width_path_input() {
+        let raw = "  \"ｄ：／ａｌｉ／。minecraft\"\u{200b}  ";
+        let normalized = normalize_local_path_input(raw);
+        #[cfg(target_os = "windows")]
+        assert_eq!(normalized, r"D:\ali\.minecraft");
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(normalized, "ｄ：／ａｌｉ／。minecraft");
+    }
+
+    #[test]
+    fn keeps_normalized_native_path_unchanged() {
+        let raw = "  'D:\\Ali\\.minecraft'  ";
+        assert_eq!(normalize_local_path_input(raw), r"D:\Ali\.minecraft");
     }
 }
