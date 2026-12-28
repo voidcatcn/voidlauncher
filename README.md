@@ -9,7 +9,7 @@
 - 原版正式版与快照版：解析 Mojang `version_manifest_v2.json` 与版本 JSON。
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
-- 可靠性：SHA-1 强制校验、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、镜像回退。
+- 可靠性：SHA-1 强制校验、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
 - 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
 - 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
 - 实例：实例隔离 + 全局内容缓存，或共享 `.minecraft` 目录。
@@ -69,6 +69,7 @@ cargo test -p launcher-core --test live_metadata -- --ignored
 ## 安全边界
 
 - 版本元数据只从官方端点读取；镜像仅重写具有可信校验和的文件。
+- 镜像失败改用 Mojang 官方源时必须在界面和任务记录中明确提示，不允许静默回退。
 - 认证与修改类请求永不走第三方镜像。
 - 非 HTTPS 地址只允许本机回环开发用途。
 - ZIP / ZIP Slip、绝对路径、`..` 与危险符号链接均被拒绝。

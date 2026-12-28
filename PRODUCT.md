@@ -17,7 +17,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 ## Positioning
 
 - 自研 Minecraft 启动内核，而不是封装现成启动器框架。
-- 下载过程透明、可验证：官方元数据、强制哈希校验、可信镜像回退、续传与可诊断错误。
+- 下载过程透明、可验证：官方元数据、强制哈希校验、带显式提示的可信镜像回退、续传与可诊断错误。
 - 通过独立平台操作层提供 Windows、macOS、Linux 一致的桌面体验。
 - 账户、Java、版本解析、内容源与启动钩子通过编译期边界扩展，不提前引入动态插件系统。
 - 本地优先、凭据安全，首版默认无遥测。
@@ -30,6 +30,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 账户体系同时支持 Microsoft 正版、用户可见离线账户和 Yggdrasil / authlib-injector。
 - Microsoft 登录由系统浏览器完成；Azure 公共客户端 ID 由部署者或用户提供，启动器不内置第三方客户端 ID。
 - 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
+- 镜像下载失败后切换 Mojang 官方源时，界面必须明确提示并记录在任务信息中，禁止静默回退。
 - 实例可由用户手动安装、修复和启动；不同游戏目录可并行运行，同一共享目录同一时间只允许一个运行进程。
 
 ## Capabilities and Constraints
@@ -38,7 +39,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 
 - 支持正式版与快照版的原版安装与启动。
 - 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
-- 支持 SHA-1 强制校验、`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和镜像回退。
+- 支持 SHA-1 强制校验、`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退。
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现和用户手动指定 Java。
 - 令牌写入系统凭据库；凭据库不可用时只保留当前会话，不写明文。
 - 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。

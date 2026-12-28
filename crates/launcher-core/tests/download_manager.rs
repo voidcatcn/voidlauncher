@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use launcher_core::download::{DownloadControl, DownloadManager, DownloadOptions, DownloadRequest};
+use launcher_core::download::{
+    DownloadControl, DownloadEvent, DownloadManager, DownloadOptions, DownloadRequest,
+};
 use launcher_core::model::{Checksum, DownloadCategory};
 use launcher_core::network::{Endpoints, NetworkService};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -484,4 +486,46 @@ async fn cancellation_interrupts_a_stalled_response_promptly() {
         .expect("join download task");
     assert!(matches!(result, Err(launcher_core::CoreError::Cancelled)));
     assert!(cancel_started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn emits_visible_event_when_switching_to_official_fallback() {
+    let body = b"mirror failed then official succeeded".to_vec();
+    let primary = TestServer::start(body.clone(), true).await;
+    primary.fail_first(1, 503);
+    let fallback = TestServer::start(body.clone(), true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let destination = dir.path().join("fallback-source.bin");
+    let options = DownloadOptions {
+        max_attempts: 2,
+        retry_base_delay: Duration::from_millis(1),
+        retry_max_delay: Duration::from_millis(2),
+        ..Default::default()
+    };
+    let manager = DownloadManager::new(network(), options);
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let request = DownloadRequest {
+        id: "fallback".into(),
+        urls: vec![primary.base_url.clone(), fallback.base_url.clone()],
+        destination: destination.clone(),
+        checksum: Checksum::Sha1(sha1_hex(&body)),
+        size: Some(body.len() as u64),
+        category: DownloadCategory::Other,
+    };
+    manager
+        .download_all(vec![request], DownloadControl::new(), Some(events_tx))
+        .await
+        .expect("fallback download");
+    assert_eq!(tokio::fs::read(&destination).await.expect("read"), body);
+
+    let mut events = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        DownloadEvent::OfficialFallback { id } if id == "fallback"
+    )));
+    assert!(primary.requests.load(Ordering::SeqCst) >= 1);
+    assert!(fallback.requests.load(Ordering::SeqCst) >= 1);
 }

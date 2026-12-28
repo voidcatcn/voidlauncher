@@ -65,6 +65,7 @@ impl Page {
 enum NoticeKind {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -411,6 +412,17 @@ impl LauncherApp {
             DownloadEvent::TaskQueued { .. }
             | DownloadEvent::TaskStarted { .. }
             | DownloadEvent::TaskProgress { .. } => false,
+            DownloadEvent::OfficialFallback { id } => {
+                self.download
+                    .recent
+                    .push(format!("下载源回退：{id} → Mojang 官方源"));
+                self.trim_recent_downloads();
+                self.notice = Some(Notice {
+                    kind: NoticeKind::Warning,
+                    text: "镜像源下载失败，已切换到 Mojang 官方源继续下载。".into(),
+                });
+                true
+            }
             DownloadEvent::TaskCompleted { id, reused } => {
                 self.download.recent.push(if reused {
                     format!("已复用 {id}")
@@ -1211,6 +1223,7 @@ impl LauncherApp {
         let color = match notice.kind {
             NoticeKind::Info => cx.theme().primary,
             NoticeKind::Success => cx.theme().success,
+            NoticeKind::Warning => cx.theme().warning,
             NoticeKind::Error => cx.theme().danger,
         };
         Some(

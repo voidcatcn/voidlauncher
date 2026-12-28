@@ -102,6 +102,11 @@ pub enum DownloadEvent {
         message: String,
         delay_ms: u64,
     },
+    /// The primary mirror attempt failed and the next attempt uses the
+    /// official fallback URL. Consumers must surface this visibly.
+    OfficialFallback {
+        id: String,
+    },
     Overall(DownloadProgress),
 }
 
@@ -645,7 +650,11 @@ async fn probe_range_with_retries(
     let mut last_error = None;
     for attempt in 0..options.max_attempts {
         control.wait_active().await?;
-        let url = &request.urls[attempt as usize % request.urls.len()];
+        let url_index = attempt as usize % request.urls.len();
+        let url = &request.urls[url_index];
+        if attempt > 0 && url_index > 0 {
+            task.emit_official_fallback();
+        }
         let permit = acquire_permit(&semaphore, control).await?;
         let result = probe_range(network, url, control).await;
         drop(permit);
@@ -772,7 +781,11 @@ async fn download_chunk(
 
     for attempt in 0..options.max_attempts {
         control.wait_active().await.map_err(ChunkError::core)?;
-        let url = &request.urls[attempt as usize % request.urls.len()];
+        let url_index = attempt as usize % request.urls.len();
+        let url = &request.urls[url_index];
+        if attempt > 0 && url_index > 0 {
+            task.emit_official_fallback();
+        }
         let permit = acquire_permit(&semaphore, &control)
             .await
             .map_err(ChunkError::core)?;
@@ -1022,7 +1035,11 @@ async fn download_single(
 
     for attempt in 0..options.max_attempts {
         control.wait_active().await?;
-        let url = &request.urls[attempt as usize % request.urls.len()];
+        let url_index = attempt as usize % request.urls.len();
+        let url = &request.urls[url_index];
+        if attempt > 0 && url_index > 0 {
+            task.emit_official_fallback();
+        }
         let permit = acquire_permit(&semaphore, control).await?;
         let result =
             stream_single_once(network, url, &part, &state, request.size, control, &task).await;
@@ -1725,6 +1742,13 @@ impl TaskTracker {
         }
     }
 
+    fn emit_official_fallback(&self) {
+        if let Some(sender) = &self.overall.events {
+            let _ = sender.send(DownloadEvent::OfficialFallback {
+                id: self.request.id.clone(),
+            });
+        }
+    }
     fn emit_retrying(&self, attempt: u32, error: Option<&CoreError>, delay: Duration) {
         if let Some(sender) = &self.overall.events {
             let _ = sender.send(DownloadEvent::TaskRetrying {
