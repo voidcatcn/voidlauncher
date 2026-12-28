@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::*;
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, Theme, ThemeMode,
@@ -76,6 +76,7 @@ struct Notice {
 struct FormInputs {
     instance_name: Entity<InputState>,
     version_id: Entity<InputState>,
+    version_search: Entity<InputState>,
     memory: Entity<InputState>,
     jvm_args: Entity<InputState>,
     offline_name: Entity<InputState>,
@@ -147,6 +148,7 @@ pub struct LauncherApp {
     log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
+    _version_search_subscription: Subscription,
     _app_lock: Option<InstanceLock>,
 }
 
@@ -175,9 +177,20 @@ impl LauncherApp {
             }
         });
 
+        let version_search = text_input(window, cx, "搜索版本 ID，例如 1.21.4", "");
+        let version_search_subscription = cx.subscribe_in(
+            &version_search,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let inputs = FormInputs {
             instance_name: text_input(window, cx, "例如：原版生存", ""),
             version_id: text_input(window, cx, "例如：1.21.4 或快照 ID", ""),
+            version_search,
             memory: text_input(
                 window,
                 cx,
@@ -233,6 +246,7 @@ impl LauncherApp {
             log_tail: String::new(),
             event_tx,
             _event_task: event_task,
+            _version_search_subscription: version_search_subscription,
             _app_lock: app_lock,
         }
     }
@@ -1633,34 +1647,42 @@ impl LauncherApp {
         let muted_fg = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let border = cx.theme().border;
+        let query = input_value(&self.inputs.version_search, cx);
+        let query_lower = query.to_lowercase();
+        let query_active = !query_lower.is_empty();
+        let matches_filter = |version: &VersionSummary| {
+            (version.version_type == "release"
+                || (self.show_snapshots && version.version_type == "snapshot"))
+                && (!query_active || version.id.to_lowercase().contains(&query_lower))
+        };
         let matching_count = self
             .versions
             .iter()
-            .filter(|version| {
-                version.version_type == "release"
-                    || (self.show_snapshots && version.version_type == "snapshot")
-            })
+            .filter(|version| matches_filter(version))
             .count();
         let filtered: Vec<VersionSummary> = self
             .versions
             .iter()
-            .filter(|version| {
-                version.version_type == "release"
-                    || (self.show_snapshots && version.version_type == "snapshot")
-            })
+            .filter(|version| matches_filter(version))
             .take(120)
             .cloned()
             .collect();
-        let scope_label = if self.show_snapshots {
-            "正式版与快照版"
+        let scope_label = if query_active {
+            format!("搜索“{}”", truncate_chars(&query, 24))
+        } else if self.show_snapshots {
+            "正式版与快照版".into()
         } else {
-            "仅正式版"
+            "仅正式版".into()
         };
         let summary = if self.versions_loaded {
-            format!(
-                "Mojang 官方清单 · {scope_label} · 显示 {} / {matching_count} 项",
-                filtered.len()
-            )
+            if matching_count > filtered.len() {
+                format!(
+                    "Mojang 官方清单 · {scope_label} · 共 {matching_count} 项，显示前 {} 项",
+                    filtered.len()
+                )
+            } else {
+                format!("Mojang 官方清单 · {scope_label} · {matching_count} 项")
+            }
         } else {
             "从 Mojang 官方清单读取版本；成功后缓存到本地".into()
         };
@@ -1668,8 +1690,9 @@ impl LauncherApp {
         let header = Self::card(cx).child(
             h_flex()
                 .justify_between()
-                .items_center()
+                .items_end()
                 .gap_4()
+                .flex_wrap()
                 .child(
                     v_flex()
                         .gap_1()
@@ -1677,13 +1700,34 @@ impl LauncherApp {
                         .child(div().text_sm().text_color(muted_fg).child(summary)),
                 )
                 .child(
-                    Checkbox::new("show-snapshots")
-                        .label("显示快照版")
-                        .checked(self.show_snapshots)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.show_snapshots = *checked;
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .gap_3()
+                        .items_end()
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .w(px(250.))
+                                .gap_1()
+                                .child(div().text_xs().child("筛选版本"))
+                                .child(
+                                    Input::new(&self.inputs.version_search)
+                                        .aria_label("搜索版本")
+                                        .cleanable(true)
+                                        .disabled(!self.versions_loaded),
+                                ),
+                        )
+                        .child(
+                            h_flex().h(px(32.)).items_center().child(
+                                Checkbox::new("show-snapshots")
+                                    .label("显示快照版")
+                                    .checked(self.show_snapshots)
+                                    .disabled(!self.versions_loaded)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.show_snapshots = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
                 ),
         );
 
@@ -1708,13 +1752,16 @@ impl LauncherApp {
                     ),
             );
         } else if filtered.is_empty() {
+            let empty_message = if query_active {
+                format!(
+                    "没有匹配“{}”的版本；请调整关键词或筛选条件。",
+                    truncate_chars(&query, 32)
+                )
+            } else {
+                "当前筛选条件下没有版本。".into()
+            };
             page = page.child(
-                Self::card(cx).child(
-                    div()
-                        .text_sm()
-                        .text_color(muted_fg)
-                        .child("当前筛选条件下没有版本。"),
-                ),
+                Self::card(cx).child(div().text_sm().text_color(muted_fg).child(empty_message)),
             );
         } else {
             let rows = filtered.into_iter().map(|version| {
@@ -2220,6 +2267,15 @@ fn format_bytes(bytes: u64) -> String {
 
 fn format_speed(bytes_per_second: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_second))
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let mut output: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    output.push('…');
+    output
 }
 
 fn shorten_path(path: &Path) -> String {
