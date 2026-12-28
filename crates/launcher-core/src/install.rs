@@ -89,6 +89,18 @@ impl ContentLayout {
     pub fn natives_dir(&self, version_id: &str) -> PathBuf {
         self.version_dir(version_id).join("natives")
     }
+    pub fn resolved_natives_dir(&self, version_id: &str) -> PathBuf {
+        let canonical = self.natives_dir(version_id);
+        if canonical.is_dir() {
+            return canonical;
+        }
+        let version_segment = safe_segment(version_id);
+        let legacy = self
+            .versions_dir()
+            .join(&version_segment)
+            .join(format!("{version_segment}-natives"));
+        if legacy.is_dir() { legacy } else { canonical }
+    }
     pub fn logging_file(&self, version_id: &str) -> PathBuf {
         self.version_dir(version_id).join("logging.xml")
     }
@@ -116,14 +128,22 @@ impl ContentLayout {
 fn safe_segment(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+') {
-            output.push(ch);
-        } else {
-            output.push('_');
-        }
+        let invalid = matches!(ch, '/' | '\\' | '\0')
+            || ch.is_control()
+            || (cfg!(windows) && matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'));
+        output.push(if invalid { '_' } else { ch });
     }
     if output.is_empty() || output == "." || output == ".." {
-        output.push('_');
+        return "_".into();
+    }
+    #[cfg(windows)]
+    {
+        while output.ends_with([' ', '.']) {
+            output.pop();
+        }
+        if output.is_empty() {
+            return "_".into();
+        }
     }
     output
 }
@@ -1035,6 +1055,17 @@ fn resolve_native_jar(
     })
 }
 
+pub(crate) fn ensure_natives_from_libraries(
+    metadata: &VersionMetadata,
+    platform: &PlatformInfo,
+    layout: &ContentLayout,
+) -> Result<PathBuf> {
+    let resolved = resolve_libraries(metadata, platform, &default_features(), "");
+    let natives_dir = layout.natives_dir(&metadata.id);
+    extract_natives(&resolved, &natives_dir, layout)?;
+    Ok(natives_dir)
+}
+
 fn native_arch(arch: ArchKind) -> &'static str {
     match arch {
         ArchKind::X86 => "32",
@@ -1217,4 +1248,79 @@ fn copy_legacy_asset(source: &Path, destination: &Path) -> Result<()> {
     }
     std::fs::copy(source, destination)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_segment_preserves_existing_local_version_names() {
+        assert_eq!(
+            safe_segment("[UO] Ultramodern optimization"),
+            "[UO] Ultramodern optimization"
+        );
+        assert_eq!(safe_segment("我的世界 整合包"), "我的世界 整合包");
+        assert_eq!(safe_segment("../escape"), ".._escape");
+        assert_eq!(safe_segment(".."), "_");
+    }
+
+    #[test]
+    fn resolved_natives_dir_accepts_hmcl_legacy_layout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = ContentLayout::shared(temp.path());
+        let legacy = layout
+            .versions_dir()
+            .join("[UO] Pack")
+            .join("[UO] Pack-natives");
+        std::fs::create_dir_all(&legacy).expect("create legacy natives");
+        assert_eq!(layout.resolved_natives_dir("[UO] Pack"), legacy);
+    }
+
+    #[test]
+    fn extracts_natives_from_existing_library_archives() {
+        use std::io::{Cursor, Write as _};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = ContentLayout::isolated(temp.path(), temp.path().join("game"));
+        let native_path = "org/example/native/1.0/native-1.0-natives-windows.jar";
+        let archive_path = layout.libraries_dir().join(native_path);
+        std::fs::create_dir_all(archive_path.parent().expect("parent")).expect("libraries dir");
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+        zip.start_file("lwjgl.dll", options).expect("start file");
+        zip.write_all(b"native").expect("write native");
+        let bytes = zip.finish().expect("finish zip").into_inner();
+        std::fs::write(&archive_path, bytes).expect("write native archive");
+
+        let metadata: VersionMetadata = serde_json::from_value(serde_json::json!({
+            "id": "local-pack",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [{
+                "name": "org.example:native:1.0",
+                "natives": { "windows": "natives-windows" },
+                "downloads": {
+                    "classifiers": {
+                        "natives-windows": {
+                            "path": native_path,
+                            "url": "https://example.invalid/unused.jar"
+                        }
+                    }
+                }
+            }]
+        }))
+        .expect("metadata");
+        let platform = PlatformInfo {
+            os: launcher_platform::OsKind::Windows,
+            arch: ArchKind::X86_64,
+            os_version: None,
+            total_memory_bytes: 0,
+        };
+
+        let natives =
+            ensure_natives_from_libraries(&metadata, &platform, &layout).expect("extract natives");
+        assert!(natives.join("lwjgl.dll").is_file());
+    }
 }

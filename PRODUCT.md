@@ -27,7 +27,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 产品形态是 Windows、macOS、Linux 桌面应用。`PRODUCT.md` 的 schema 没有独立 desktop 枚举，因此平台值记录为 `adaptive`，不表示移动端产品。
 - 主要界面语言为简体中文，使用中性、简洁、专业的技术语气。
 - 用户可选择“实例隔离 + 全局内容缓存”或共享 `.minecraft` 目录两种游戏目录模式。
-- 首次启动进入单页 OOBE 设置 Minecraft 位置，默认位置预填，可通过系统文件夹选择器选择或手动输入；支持正/反斜杠、盘符大小写和常见全角标点规范化，并即时显示目录识别结果。完成后进入主界面，后续可在设置页修改。共享模式直接使用该目录，隔离模式会在其下创建 `instances/<实例 ID>`；修改位置不移动已有实例文件。
+- 首次启动进入单页 OOBE 设置 Minecraft 位置，默认位置预填，可通过系统文件夹选择器选择或手动输入；支持正/反斜杠、盘符大小写和常见全角标点规范化，并即时显示目录识别结果。完成后进入主界面，后续可在设置页修改。共享模式直接使用该目录，隔离模式会在其下创建 `instances/<实例 ID>`；修改位置不移动已有实例文件。选择或切换目录时会扫描 `versions/<版本>/<版本>.json`，将本机已有版本自动导入实例列表；支持识别原版、Fabric、Forge、NeoForge、Quilt、版本隔离目录与 `inheritsFrom` 继承元数据。
 - 账户体系同时支持 Microsoft 正版、用户可见离线账户和 Yggdrasil / authlib-injector。
 - Microsoft 登录由系统浏览器完成；Azure 公共客户端 ID 由部署者或用户提供，启动器不内置第三方客户端 ID。
 - 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
@@ -44,12 +44,13 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现和用户手动指定 Java。
 - 令牌写入系统凭据库；凭据库不可用时只保留当前会话，不写明文。
 - 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
+- 支持扫描并导入所选根目录下的本机已有版本；兼容 HMCL/PCL 常见的 `<版本>-natives` 目录，缺失 natives 时从现有依赖库安全解压，不改写版本 JSON 或已有存档。
 - 支持实例隔离、共享 `.minecraft`、多实例进程监督和日志捕获。
 - 日志和错误信息必须对访问令牌脱敏。
 
 首版明确边界：
 
-- Forge、NeoForge、Fabric、Quilt 等加载器不在首版范围内。
+- Forge、NeoForge、Fabric、Quilt 等加载器的下载安装与整合包管理不在首版范围内；首版会识别并尝试按本机现有元数据启动这些已有实例，缺少运行文件时明确报错。
 - `old_beta` 与 `old_alpha` 旧版本不在首版范围内。
 - 首版不包含启动器自更新、新闻流、遥测、模组管理或整合包管理。
 - 不提供动态插件 ABI；扩展点保持为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。

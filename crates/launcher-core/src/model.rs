@@ -31,9 +31,14 @@ pub struct VersionSummary {
 #[serde(rename_all = "camelCase")]
 pub struct VersionMetadata {
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub version_type: String,
+    #[serde(default)]
     pub main_class: String,
+    #[serde(default)]
+    pub inherits_from: Option<String>,
+    #[serde(default)]
+    pub jar: Option<String>,
     #[serde(default)]
     pub minecraft_arguments: Option<String>,
     #[serde(default)]

@@ -20,9 +20,9 @@ use gpui_kit::*;
 use launcher_core::{
     AccountKind, AccountRecord, AccountsFile, AuthSession, ContentLayout, DownloadControl,
     DownloadEvent, DownloadProgress, GameDirectoryMode, GameStatus, InstallRequest,
-    InstalledVersion, InstanceRecord, InstancesFile, LaunchOptions, LaunchService,
-    LauncherServices, RunningGame, ThemePreference, VersionManifest, VersionSummary, save_accounts,
-    save_instances, save_settings, split_arguments,
+    InstalledVersion, InstanceRecord, InstanceSource, InstancesFile, LaunchOptions, LaunchService,
+    LauncherServices, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
+    discover_local_versions, save_accounts, save_instances, save_settings, split_arguments,
 };
 use launcher_platform::{
     AppPaths, CredentialStore, InstanceLock, PlatformInfo, normalize_local_path_input,
@@ -177,9 +177,9 @@ impl LauncherApp {
             paths,
             platform,
             credentials,
-            settings,
+            mut settings,
             accounts,
-            instances,
+            mut instances,
             services,
             app_lock,
         } = bootstrap;
@@ -194,6 +194,22 @@ impl LauncherApp {
                 }
             }
         });
+
+        let current_root = settings.effective_minecraft_root(&paths);
+        if settings.onboarding_completed
+            && settings.last_local_scan_root.as_deref() != Some(current_root.as_path())
+        {
+            let (total, added) =
+                merge_discovered_instances(&mut instances, &current_root, &settings);
+            settings.last_local_scan_root = Some(current_root.clone());
+            if let Err(error) = save_instances(paths.instances_file(), &instances) {
+                tracing::warn!(%error, "failed to save discovered local instances");
+            }
+            if let Err(error) = save_settings(paths.settings_file(), &settings) {
+                tracing::warn!(%error, "failed to persist local instance scan marker");
+            }
+            tracing::info!(total, added, root = %current_root.display(), "scanned local Minecraft versions");
+        }
 
         let initial_minecraft_root = settings.effective_minecraft_root(&paths);
         let initial_minecraft_root = initial_minecraft_root.to_string_lossy().into_owned();
@@ -614,6 +630,8 @@ impl LauncherApp {
             jvm_args,
             created_at: Utc::now(),
             last_played_at: None,
+            source: InstanceSource::Managed,
+            loader: None,
         };
         self.start_install(record, cx);
     }
@@ -734,11 +752,18 @@ impl LauncherApp {
                         .await
                         .map_err(|error| error.to_string())?,
                 };
-                let installed = LaunchService::load_installed(&layout, &instance.version_id)
-                    .map_err(|_| "实例尚未安装，请先点击“安装 / 修复”".to_owned())?;
-                let metadata =
-                    LaunchService::load_installed_metadata(&layout, &instance.version_id)
-                        .map_err(|error| format!("版本元数据损坏：{error}"))?;
+                let installed = LaunchService::load_installed(&layout, &instance.version_id).ok();
+                let metadata = LaunchService::load_installed_metadata(
+                    &layout,
+                    &instance.version_id,
+                )
+                .map_err(|error| {
+                    if installed.is_none() && !layout.version_json(&instance.version_id).is_file() {
+                        "实例尚未安装，请先准备运行环境".to_owned()
+                    } else {
+                        format!("版本元数据损坏：{error}")
+                    }
+                })?;
                 let injector = if account.kind == AccountKind::Yggdrasil {
                     Some(
                         services
@@ -772,7 +797,9 @@ impl LauncherApp {
                         &layout,
                         &session,
                         &options,
-                        installed.runtime_java.as_deref(),
+                        installed
+                            .as_ref()
+                            .and_then(|installed| installed.runtime_java.as_deref()),
                         injector.as_deref(),
                     )
                     .await
@@ -991,6 +1018,7 @@ impl LauncherApp {
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous_root = self.settings.effective_minecraft_root(&self.paths);
         let concurrency = match input_value(&self.inputs.concurrency, cx).parse::<usize>() {
             Ok(value) if (1..=32).contains(&value) => value,
             _ => {
@@ -1011,6 +1039,26 @@ impl LauncherApp {
         self.settings.download_concurrency = concurrency;
         self.settings.minecraft_root = Some(root.clone());
         self.settings.msa_client_id = (!client_id.is_empty()).then_some(client_id);
+        let needs_local_scan = previous_root != root
+            || self.settings.last_local_scan_root.as_deref() != Some(root.as_path());
+        let mut discovered = 0usize;
+        if needs_local_scan {
+            let (total, _) = merge_discovered_instances(&mut self.instances, &root, &self.settings);
+            discovered = total;
+            self.settings.last_local_scan_root = Some(root.clone());
+            if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
+                self.set_notice(NoticeKind::Error, format!("本机实例保存失败：{error}"));
+                cx.notify();
+                return;
+            }
+            if self.selected_instance_id.is_none() {
+                self.selected_instance_id = self
+                    .instances
+                    .instances
+                    .first()
+                    .map(|instance| instance.id.clone());
+            }
+        }
         if let Err(error) = save_settings(self.paths.settings_file(), &self.settings) {
             self.set_notice(NoticeKind::Error, format!("设置保存失败：{error}"));
             cx.notify();
@@ -1023,7 +1071,14 @@ impl LauncherApp {
         match LauncherServices::new(self.paths.clone(), self.credentials.clone(), &self.settings) {
             Ok(services) => {
                 self.services = services;
-                self.set_notice(NoticeKind::Success, "设置已保存并应用");
+                if needs_local_scan {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("设置已保存并应用；已识别 {discovered} 个本机实例"),
+                    );
+                } else {
+                    self.set_notice(NoticeKind::Success, "设置已保存并应用");
+                }
             }
             Err(error) => self.set_notice(NoticeKind::Error, format!("服务重建失败：{error}")),
         }
@@ -1042,18 +1097,69 @@ impl LauncherApp {
         let mut updated = self.settings.clone();
         updated.minecraft_root = Some(root.clone());
         updated.onboarding_completed = true;
+        let mut updated_instances = self.instances.clone();
+        let (discovered, _) = merge_discovered_instances(&mut updated_instances, &root, &updated);
+        updated.last_local_scan_root = Some(root.clone());
+        if let Err(error) = save_instances(self.paths.instances_file(), &updated_instances) {
+            self.set_notice(NoticeKind::Error, format!("本机实例保存失败：{error}"));
+            cx.notify();
+            return;
+        }
         if let Err(error) = save_settings(self.paths.settings_file(), &updated) {
             self.set_notice(NoticeKind::Error, format!("首次设置保存失败：{error}"));
             cx.notify();
             return;
         }
         self.settings = updated;
+        self.instances = updated_instances;
+        if self.selected_instance_id.is_none() {
+            self.selected_instance_id = self
+                .instances
+                .instances
+                .first()
+                .map(|instance| instance.id.clone());
+        }
         let root_text = root.to_string_lossy().into_owned();
         self.inputs.minecraft_root.update(cx, |state, cx| {
             state.set_value(root_text, window, cx);
         });
         self.onboarding_open = false;
-        self.notice = None;
+        self.notice = if discovered > 0 {
+            Some(Notice {
+                kind: NoticeKind::Success,
+                text: format!("已识别 {discovered} 个本机 Minecraft 实例"),
+            })
+        } else {
+            None
+        };
+        cx.notify();
+    }
+
+    fn rescan_local_instances(&mut self, cx: &mut Context<Self>) {
+        let root = self.settings.effective_minecraft_root(&self.paths);
+        let (total, added) = merge_discovered_instances(&mut self.instances, &root, &self.settings);
+        self.settings.last_local_scan_root = Some(root);
+        if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
+            self.set_notice(NoticeKind::Error, format!("本机实例保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = save_settings(self.paths.settings_file(), &self.settings) {
+            self.set_notice(NoticeKind::Error, format!("扫描标记保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        if self.selected_instance_id.is_none() {
+            self.selected_instance_id = self
+                .instances
+                .instances
+                .first()
+                .map(|instance| instance.id.clone());
+        }
+        self.set_notice(
+            NoticeKind::Success,
+            format!("已识别 {total} 个本机实例，其中新增 {added} 个"),
+        );
         cx.notify();
     }
 
@@ -1512,7 +1618,12 @@ impl LauncherApp {
                     selected
                         .as_ref()
                         .map(|instance| {
-                            format!("{} · Minecraft {}", instance.name, instance.version_id)
+                            format!(
+                                "{} · Minecraft {} · {}",
+                                instance.name,
+                                instance.version_id,
+                                instance.loader.as_deref().unwrap_or("已安装")
+                            )
                         })
                         .unwrap_or_else(|| {
                             if active_account.is_none() {
@@ -1541,10 +1652,20 @@ impl LauncherApp {
                         )))
                     .when_some(selected.as_ref(), |row, instance| {
                         row.child(div().px_3().py_2().rounded(px(8.)).bg(muted).child(format!(
-                            "目录模式：{} · {}",
-                            match instance.mode {
-                                GameDirectoryMode::Isolated => "实例隔离",
-                                GameDirectoryMode::Shared => "共享 .minecraft",
+                            "{}：{} · {}",
+                            if instance.source == InstanceSource::Local {
+                                "本机实例"
+                            } else {
+                                "目录模式"
+                            },
+                            match (instance.source, instance.mode) {
+                                (InstanceSource::Local, GameDirectoryMode::Isolated) => "实例隔离",
+                                (InstanceSource::Local, GameDirectoryMode::Shared) =>
+                                    "共享 .minecraft",
+                                (InstanceSource::Managed, GameDirectoryMode::Isolated) =>
+                                    "实例隔离",
+                                (InstanceSource::Managed, GameDirectoryMode::Shared) =>
+                                    "共享 .minecraft",
                             },
                             shorten_path(&instance.game_dir)
                         )))
@@ -1668,6 +1789,39 @@ impl LauncherApp {
         let primary = cx.theme().primary;
         let success = cx.theme().success;
         let danger = cx.theme().danger;
+        let root = self.settings.effective_minecraft_root(&self.paths);
+        let local_count = self
+            .instances
+            .instances
+            .iter()
+            .filter(|instance| instance.source == InstanceSource::Local)
+            .count();
+        let local_card = Self::card(cx).child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .child(div().font_bold().child("本机已有实例"))
+                        .child(div().text_xs().text_color(muted_fg).child(format!(
+                            "扫描 {} 下的 versions 目录，已识别 {} 个本机版本",
+                            shorten_path(&root),
+                            local_count
+                        ))),
+                )
+                .child(
+                    Button::new("instances-rescan-local")
+                        .secondary()
+                        .label("重新扫描本机实例")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rescan_local_instances(cx);
+                        })),
+                ),
+        );
 
         let form = Self::card(cx)
             .child(div().text_lg().font_bold().child("创建并安装实例"))
@@ -1716,7 +1870,7 @@ impl LauncherApp {
         if let Some(download_card) = download_card {
             page = page.child(download_card);
         }
-        page = page.child(form);
+        page = page.child(local_card).child(form);
 
         if self.versions_loaded {
             let latest: Vec<VersionSummary> = self
@@ -1756,7 +1910,7 @@ impl LauncherApp {
                 Self::card(cx)
                     .child(div().font_bold().child("还没有实例"))
                     .child(div().text_sm().text_color(muted_fg).child(
-                        "填写版本 ID 后点击“创建并安装”，即可下载并准备启动。也可以先到版本安装页载入官方列表。",
+                        "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
                     )),
             );
         }
@@ -1764,6 +1918,7 @@ impl LauncherApp {
         let instances = self.instances.instances.clone();
         for instance in instances {
             let _id = instance.id.clone();
+            let is_local = instance.source == InstanceSource::Local;
             let selected = self.selected_instance_id.as_deref() == Some(instance.id.as_str());
             let status = self
                 .running
@@ -1811,6 +1966,9 @@ impl LauncherApp {
                                             .when(selected, |row| {
                                                 row.child(status_badge("当前", primary))
                                             })
+                                            .when(is_local, |row| {
+                                                row.child(status_badge("本机", success))
+                                            })
                                             .when_some(status.clone(), |row, status| {
                                                 let (text, color) = match status {
                                                     GameStatus::Running => ("运行中", success),
@@ -1826,11 +1984,15 @@ impl LauncherApp {
                                             }),
                                     )
                                     .child(div().text_sm().child(format!(
-                                        "Minecraft {} · {} · 内存 {}",
+                                        "Minecraft {} · {} · {} · 内存 {}",
                                         instance.version_id,
-                                        match instance.mode {
-                                            GameDirectoryMode::Isolated => "实例隔离 + 全局缓存",
-                                            GameDirectoryMode::Shared => "共享 .minecraft",
+                                        instance.loader.as_deref().unwrap_or("Minecraft"),
+                                        match (is_local, instance.mode) {
+                                            (true, GameDirectoryMode::Isolated) => "本机实例隔离",
+                                            (true, GameDirectoryMode::Shared) => "共享 .minecraft",
+                                            (false, GameDirectoryMode::Isolated) =>
+                                                "实例隔离 + 全局缓存",
+                                            (false, GameDirectoryMode::Shared) => "共享 .minecraft",
                                         },
                                         memory_text
                                     )))
@@ -1852,15 +2014,17 @@ impl LauncherApp {
                                                 this.select_instance(&select_id, cx);
                                             })),
                                     )
-                                    .child(
-                                        Button::new(format!("instance-install-{install_id}"))
-                                            .secondary()
-                                            .label("安装 / 修复")
-                                            .disabled(self.download.active)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.install_existing(&install_id, cx);
-                                            })),
-                                    )
+                                    .when(!is_local, |buttons| {
+                                        buttons.child(
+                                            Button::new(format!("instance-install-{install_id}"))
+                                                .secondary()
+                                                .label("安装 / 修复")
+                                                .disabled(self.download.active)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.install_existing(&install_id, cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new(format!("instance-launch-{launch_id}"))
                                             .primary()
@@ -2743,6 +2907,73 @@ fn format_bytes(bytes: u64) -> String {
 
 fn format_speed(bytes_per_second: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_second))
+}
+
+fn merge_discovered_instances(
+    instances: &mut InstancesFile,
+    root: &Path,
+    settings: &launcher_core::LauncherSettings,
+) -> (usize, usize) {
+    let discovered = discover_local_versions(root);
+    let total = discovered.len();
+    let mut added = 0usize;
+    let now = Utc::now();
+
+    for local in discovered {
+        let LocalVersion {
+            record_id,
+            version_id,
+            directory,
+            loader,
+            isolated,
+            ..
+        } = local;
+        let mode = if isolated {
+            GameDirectoryMode::Isolated
+        } else {
+            GameDirectoryMode::Shared
+        };
+        let game_dir = if isolated {
+            directory
+        } else {
+            root.to_path_buf()
+        };
+        let loader = Some(loader.label().to_owned());
+
+        if let Some(existing) = instances
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == record_id)
+        {
+            existing.version_id = version_id;
+            existing.mode = mode;
+            existing.game_dir = game_dir;
+            existing.content_root = root.to_path_buf();
+            existing.source = InstanceSource::Local;
+            existing.loader = loader;
+            continue;
+        }
+
+        added += 1;
+        instances.instances.push(InstanceRecord {
+            id: record_id,
+            name: version_id.clone(),
+            version_id,
+            mode,
+            game_dir,
+            content_root: root.to_path_buf(),
+            java_path: None,
+            min_memory_mb: Some(settings.default_min_memory_mb),
+            max_memory_mb: Some(settings.default_max_memory_mb),
+            jvm_args: Vec::new(),
+            created_at: now,
+            last_played_at: None,
+            source: InstanceSource::Local,
+            loader,
+        });
+    }
+
+    (total, added)
 }
 
 fn normalize_minecraft_root(raw: &str) -> std::result::Result<PathBuf, String> {

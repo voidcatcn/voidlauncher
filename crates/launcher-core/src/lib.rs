@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod discovery;
 pub mod download;
 pub mod error;
 pub mod extensions;
@@ -11,6 +12,7 @@ pub mod services;
 pub mod storage;
 
 pub use auth::{AuthService, AuthSession, offline_uuid};
+pub use discovery::{LocalLoader, LocalVersion, discover_local_versions};
 pub use download::{
     DownloadControl, DownloadEvent, DownloadManager, DownloadOptions, DownloadProgress,
     DownloadRequest, DownloadSummary,
@@ -26,7 +28,7 @@ pub use model::*;
 pub use network::{Endpoints, NetworkService};
 pub use services::LauncherServices;
 pub use storage::{
-    AccountKind, AccountRecord, AccountsFile, GameDirectoryMode, InstanceRecord, InstancesFile,
-    LauncherSettings, ThemePreference, load_accounts, load_instances, load_settings, save_accounts,
-    save_instances, save_settings,
+    AccountKind, AccountRecord, AccountsFile, GameDirectoryMode, InstanceRecord, InstanceSource,
+    InstancesFile, LauncherSettings, ThemePreference, load_accounts, load_instances, load_settings,
+    save_accounts, save_instances, save_settings,
 };

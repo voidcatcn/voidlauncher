@@ -32,6 +32,8 @@ pub struct LauncherSettings {
     pub minecraft_root: Option<PathBuf>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub last_local_scan_root: Option<PathBuf>,
 }
 
 impl Default for LauncherSettings {
@@ -48,6 +50,7 @@ impl Default for LauncherSettings {
             msa_client_id: None,
             minecraft_root: None,
             onboarding_completed: false,
+            last_local_scan_root: None,
         }
     }
 }
@@ -185,6 +188,14 @@ pub enum GameDirectoryMode {
     Shared,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceSource {
+    #[default]
+    Managed,
+    Local,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceRecord {
     pub id: String,
@@ -204,6 +215,10 @@ pub struct InstanceRecord {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub last_played_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub source: InstanceSource,
+    #[serde(default)]
+    pub loader: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +322,7 @@ mod tests {
         let loaded = load_settings(&path, &platform).expect("load legacy settings");
         assert!(loaded.minecraft_root.is_none());
         assert!(!loaded.onboarding_completed);
+        assert!(loaded.last_local_scan_root.is_none());
     }
     #[test]
     fn settings_round_trip_and_accounts_follow_active_rules() {
@@ -323,11 +339,13 @@ mod tests {
         settings.download_concurrency = 12;
         settings.minecraft_root = Some(dir.path().join("custom-minecraft"));
         settings.onboarding_completed = true;
+        settings.last_local_scan_root = settings.minecraft_root.clone();
         save_settings(&settings_path, &settings).expect("save");
         let loaded = load_settings(&settings_path, &platform).expect("load");
         assert_eq!(loaded.download_concurrency, 12);
         assert_eq!(loaded.minecraft_root, settings.minecraft_root);
         assert!(loaded.onboarding_completed);
+        assert_eq!(loaded.last_local_scan_root, settings.last_local_scan_root);
 
         let mut accounts = AccountsFile::default();
         let account = AccountRecord {

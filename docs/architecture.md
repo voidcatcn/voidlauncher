@@ -24,7 +24,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 目标平台：Windows、macOS、Linux。
 - 版本：正式版 + 快照版；`old_beta` / `old_alpha` 后续扩展。
 - 认证：Microsoft 正版、用户可见离线账户、Yggdrasil / authlib-injector。
-- 目录：用户可选择“实例隔离 + 全局缓存”或共享 `.minecraft`。
+- 目录：用户可选择“实例隔离 + 全局缓存”或共享 `.minecraft`；切换目录或手动重扫时读取 `versions/<版本>/<版本>.json`，导入本机已有实例并保留用户修改的内存、Java 与 JVM 参数。
 - 下载：文件级并行；文件 `>= 16 MiB` 时尝试 `8 MiB` 分片，单文件最多 `4` 并发，全局默认 `8` 连接；服务端不支持 Range 时降级单流。
 - 下载源：元数据只信官方；镜像只重写具有可信哈希的文件；回退官方源必须显式告警，禁止静默切换。
 - 续传：`.part` + sidecar，可跨重启续传，支持暂停、继续、取消与重试。
@@ -44,7 +44,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 ## 当前实现映射
 
 - `launcher-platform`：`AppPaths`、系统凭据库、`InstanceLock`、`ManagedProcess` / `ProcessControl`、Java 探测、`PlatformInfo`、原子写入与原生目录选择器。
-- `launcher-core`：`model`、`network`、`download`、`install`、`auth`、`launch`、`storage`、`services`、`extensions`。
+- `launcher-core`：`model`、`network`、`download`、`install`、`auth`、`launch`、`discovery`、`storage`、`services`、`extensions`。
 - `launcher-app`：GPUI + gpui-kit 单窗口界面与后台 Tokio 事件桥。
 - 扩展 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
 - Microsoft 登录使用系统浏览器回环回调；部署方需要提供自己的 Azure 公共客户端 ID，并在应用注册中配置 `http://localhost` 回环重定向。

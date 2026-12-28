@@ -12,7 +12,9 @@ use tokio::sync::watch;
 
 use crate::auth::AuthSession;
 use crate::error::{CoreError, Result};
-use crate::install::{ContentLayout, InstalledVersion, classpath_library_paths};
+use crate::install::{
+    ContentLayout, InstalledVersion, classpath_library_paths, ensure_natives_from_libraries,
+};
 use crate::model::*;
 use crate::rules::{RuleContext, default_features};
 
@@ -121,8 +123,7 @@ impl LaunchService {
         layout: &ContentLayout,
         version_id: &str,
     ) -> Result<VersionMetadata> {
-        let bytes = std::fs::read(layout.version_json(version_id))?;
-        Ok(serde_json::from_slice(&bytes)?)
+        load_metadata_recursive(layout, version_id, 0)
     }
 
     pub async fn resolve_java(
@@ -179,17 +180,15 @@ impl LaunchService {
         let java = self
             .resolve_java(options, managed_java, metadata.required_java_major())
             .await?;
-        if !layout.client_jar(&metadata.id).is_file() {
+        let client_jar = resolved_client_jar(layout, metadata);
+        if !client_jar.is_file() {
             return Err(CoreError::LaunchArgument(format!(
                 "客户端 JAR 不存在，请先安装版本：{}",
-                layout.client_jar(&metadata.id).display()
+                client_jar.display()
             )));
         }
-        if !layout.natives_dir(&metadata.id).is_dir() {
-            return Err(CoreError::LaunchArgument(format!(
-                "natives 目录不存在，请重新安装版本：{}",
-                layout.natives_dir(&metadata.id).display()
-            )));
+        if !directory_has_entries(&layout.resolved_natives_dir(&metadata.id)) {
+            ensure_natives_from_libraries(metadata, &self.platform, layout)?;
         }
 
         let log_file = new_log_file(layout.game_dir());
@@ -237,6 +236,127 @@ impl LaunchService {
             _lock: Some(lock),
         })
     }
+}
+
+fn directory_has_entries(path: &Path) -> bool {
+    path.is_dir()
+        && std::fs::read_dir(path)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
+}
+
+fn resolved_client_jar(layout: &ContentLayout, metadata: &VersionMetadata) -> PathBuf {
+    let jar_id = metadata.jar.as_deref().unwrap_or(&metadata.id);
+    layout.client_jar(jar_id)
+}
+
+fn load_metadata_recursive(
+    layout: &ContentLayout,
+    version_id: &str,
+    depth: u8,
+) -> Result<VersionMetadata> {
+    if depth >= 8 {
+        return Err(CoreError::Other("版本继承层级超过 8 层".into()));
+    }
+    let bytes = std::fs::read(layout.version_json(version_id))?;
+    let child: VersionMetadata = serde_json::from_slice(&bytes)?;
+    let Some(parent_id) = child
+        .inherits_from
+        .as_deref()
+        .filter(|parent| *parent != version_id)
+    else {
+        return Ok(child);
+    };
+
+    let parent = load_metadata_recursive(layout, parent_id, depth + 1)?;
+    let explicit_jar = child.jar.clone();
+    let own_jar = layout
+        .client_jar(version_id)
+        .is_file()
+        .then(|| version_id.to_owned());
+    let parent_jar = parent.jar.clone().unwrap_or_else(|| parent.id.clone());
+    let mut merged = merge_version_metadata(parent, child);
+    merged.jar = explicit_jar.or(own_jar).or(Some(parent_jar));
+    merged.inherits_from = None;
+    Ok(merged)
+}
+
+fn merge_version_metadata(parent: VersionMetadata, child: VersionMetadata) -> VersionMetadata {
+    let mut merged = parent.clone();
+    merged.id = child.id.clone();
+    if !child.version_type.is_empty() {
+        merged.version_type = child.version_type.clone();
+    }
+    if !child.main_class.is_empty() {
+        merged.main_class = child.main_class.clone();
+    }
+    merged.inherits_from = None;
+    merged.jar = child.jar.clone();
+    merged.minecraft_arguments = child.minecraft_arguments.or(parent.minecraft_arguments);
+    merged.arguments = merge_arguments(parent.arguments.as_ref(), child.arguments.as_ref());
+    merged.libraries = merge_libraries(&parent.libraries, child.libraries.clone());
+    merged.asset_index = child.asset_index.or(parent.asset_index);
+    merged.assets = child.assets.or(parent.assets);
+    merged.downloads = if child.downloads.client.is_some() || child.downloads.server.is_some() {
+        child.downloads
+    } else {
+        parent.downloads
+    };
+    merged.java_version = child.java_version.or(parent.java_version);
+    merged.logging = child.logging.or(parent.logging);
+    merged.compliance_level = child.compliance_level.or(parent.compliance_level);
+    merged.minimum_launcher_version = child
+        .minimum_launcher_version
+        .or(parent.minimum_launcher_version);
+    merged.release_time = child.release_time.or(parent.release_time);
+    merged.time = child.time.or(parent.time);
+    merged
+}
+
+fn merge_arguments(
+    parent: Option<&VersionArguments>,
+    child: Option<&VersionArguments>,
+) -> Option<VersionArguments> {
+    if parent.is_none() && child.is_none() {
+        return None;
+    }
+    let mut merged = parent.cloned().unwrap_or_default();
+    if let Some(child) = child {
+        merged.game.extend(child.game.clone());
+        merged.jvm.extend(child.jvm.clone());
+        merged
+            .default_user_jvm
+            .extend(child.default_user_jvm.clone());
+    }
+    if merged.game.is_empty() && merged.jvm.is_empty() && merged.default_user_jvm.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+fn merge_libraries(parent: &[Library], child: Vec<Library>) -> Vec<Library> {
+    let mut merged = parent.to_vec();
+    for library in child {
+        let key = library_identity(&library.name);
+        if let Some(index) = merged
+            .iter()
+            .position(|existing| library_identity(&existing.name) == key)
+        {
+            merged[index] = library;
+        } else {
+            merged.push(library);
+        }
+    }
+    merged
+}
+
+fn library_identity(name: &str) -> String {
+    let mut parts = name.split(':');
+    let group = parts.next().unwrap_or_default();
+    let artifact = parts.next().unwrap_or_default();
+    let classifier = parts.nth(1).unwrap_or_default();
+    format!("{group}:{artifact}:{classifier}")
 }
 
 fn game_status_from_exit(status: ExitStatus) -> GameStatus {
@@ -319,8 +439,7 @@ pub fn build_launch_plan(
             classpath_entries.push(value);
         }
     }
-    let client_jar = layout
-        .client_jar(&metadata.id)
+    let client_jar = resolved_client_jar(layout, metadata)
         .to_string_lossy()
         .into_owned();
     if seen.insert(client_jar.clone()) {
@@ -333,7 +452,7 @@ pub fn build_launch_plan(
         ":"
     };
     let classpath = classpath_entries.join(classpath_separator);
-    let natives_dir = layout.natives_dir(&metadata.id);
+    let natives_dir = layout.resolved_natives_dir(&metadata.id);
     let asset_index_name = metadata
         .asset_index
         .as_ref()
@@ -421,10 +540,12 @@ pub fn build_launch_plan(
         .and_then(|config| config.client.as_ref())
     {
         let logging_path = layout.logging_file(&metadata.id);
-        let logging_arg = logging
-            .argument
-            .replace("${path}", &logging_path.to_string_lossy());
-        jvm_args.push(substitute_string(&logging_arg, &placeholders)?);
+        if logging_path.is_file() {
+            let logging_arg = logging
+                .argument
+                .replace("${path}", &logging_path.to_string_lossy());
+            jvm_args.push(substitute_string(&logging_arg, &placeholders)?);
+        }
     }
 
     if let Some(server) = &session.authlib_server {
@@ -899,5 +1020,57 @@ mod tests {
             split_arguments("-Dfoo=\"hello world\" -XX:+UseG1GC 'two words'"),
             vec!["-Dfoo=hello world", "-XX:+UseG1GC", "two words"]
         );
+    }
+    #[test]
+    fn resolves_inherited_metadata_and_parent_jar_fallback() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = ContentLayout::isolated(temp.path(), temp.path().join("game"));
+        let parent_dir = layout.version_dir("1.20.1");
+        let child_dir = layout.version_dir("Modded Pack");
+        std::fs::create_dir_all(&parent_dir).expect("parent dir");
+        std::fs::create_dir_all(&child_dir).expect("child dir");
+        std::fs::write(
+            parent_dir.join("1.20.1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "1.20.1",
+                "type": "release",
+                "mainClass": "net.minecraft.client.main.Main",
+                "assetIndex": {
+                    "id": "5",
+                    "sha1": "0000000000000000000000000000000000000000",
+                    "url": "https://example.invalid/index.json"
+                },
+                "arguments": {
+                    "game": ["--username", "${auth_player_name}"],
+                    "jvm": ["-cp", "${classpath}"]
+                },
+                "libraries": [{ "name": "org.example:parent:1.0" }]
+            }))
+            .expect("parent json"),
+        )
+        .expect("write parent json");
+        std::fs::write(
+            child_dir.join("Modded Pack.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "Modded Pack",
+                "type": "release",
+                "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "inheritsFrom": "1.20.1",
+                "libraries": [
+                    { "name": "org.example:parent:1.0" },
+                    { "name": "net.fabricmc:fabric-loader:0.16.0" }
+                ]
+            }))
+            .expect("child json"),
+        )
+        .expect("write child json");
+
+        let metadata = LaunchService::load_installed_metadata(&layout, "Modded Pack")
+            .expect("resolve metadata");
+        assert_eq!(metadata.id, "Modded Pack");
+        assert_eq!(metadata.jar.as_deref(), Some("1.20.1"));
+        assert_eq!(metadata.asset_index.expect("asset index").id, "5");
+        assert!(metadata.arguments.expect("arguments").game.len() >= 2);
+        assert_eq!(metadata.libraries.len(), 2);
     }
 }
