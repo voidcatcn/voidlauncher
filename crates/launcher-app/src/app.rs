@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui_kit::component::checkbox::Checkbox;
@@ -91,9 +92,16 @@ struct FormInputs {
 struct DownloadUi {
     active: bool,
     paused: bool,
+    cancelling: bool,
     control: Option<DownloadControl>,
     progress: DownloadProgress,
     recent: Vec<String>,
+    last_progress_notify: Option<Instant>,
+}
+
+enum TaskError {
+    Cancelled,
+    Message(String),
 }
 
 struct RunningView {
@@ -107,7 +115,7 @@ enum UiEvent {
     Download(DownloadEvent),
     InstallFinished {
         instance_id: String,
-        result: std::result::Result<InstalledVersion, String>,
+        result: std::result::Result<InstalledVersion, TaskError>,
     },
     AuthSucceeded {
         record: AccountRecord,
@@ -293,14 +301,21 @@ impl LauncherApp {
                     self.versions_loaded = true;
                 }
             }
-            UiEvent::Download(event) => self.apply_download_event(event),
+            UiEvent::Download(event) => {
+                if self.apply_download_event(event) {
+                    cx.notify();
+                }
+                return;
+            }
             UiEvent::InstallFinished {
                 instance_id,
                 result,
             } => {
                 self.download.active = false;
                 self.download.paused = false;
+                self.download.cancelling = false;
                 self.download.control = None;
+                self.download.last_progress_notify = None;
                 match result {
                     Ok(installed) => {
                         self.selected_instance_id = Some(instance_id);
@@ -309,7 +324,12 @@ impl LauncherApp {
                             format!("{} 安装完成，可以启动", installed.version_id),
                         );
                     }
-                    Err(error) => self.set_notice(NoticeKind::Error, format!("安装失败：{error}")),
+                    Err(TaskError::Cancelled) => {
+                        self.set_notice(NoticeKind::Info, "下载已取消，已保留临时分片以便下次续传")
+                    }
+                    Err(TaskError::Message(error)) => {
+                        self.set_notice(NoticeKind::Error, format!("安装失败：{error}"))
+                    }
                 }
             }
             UiEvent::AuthSucceeded { record, session } => {
@@ -386,10 +406,11 @@ impl LauncherApp {
         cx.notify();
     }
 
-    fn apply_download_event(&mut self, event: DownloadEvent) {
+    fn apply_download_event(&mut self, event: DownloadEvent) -> bool {
         match event {
-            DownloadEvent::TaskQueued { .. } | DownloadEvent::TaskStarted { .. } => {}
-            DownloadEvent::TaskProgress { .. } => {}
+            DownloadEvent::TaskQueued { .. }
+            | DownloadEvent::TaskStarted { .. }
+            | DownloadEvent::TaskProgress { .. } => false,
             DownloadEvent::TaskCompleted { id, reused } => {
                 self.download.recent.push(if reused {
                     format!("已复用 {id}")
@@ -397,6 +418,7 @@ impl LauncherApp {
                     format!("已完成 {id}")
                 });
                 self.trim_recent_downloads();
+                true
             }
             DownloadEvent::TaskRetrying {
                 id,
@@ -409,12 +431,18 @@ impl LauncherApp {
                     delay_ms
                 ));
                 self.trim_recent_downloads();
+                true
             }
             DownloadEvent::Overall(progress) => {
                 self.download.progress = progress;
-                if progress.total_files > 0 && progress.completed_files >= progress.total_files {
-                    self.download.active = false;
+                let now = Instant::now();
+                let should_notify = self.download.last_progress_notify.map_or(true, |last| {
+                    now.duration_since(last) >= Duration::from_millis(100)
+                });
+                if should_notify {
+                    self.download.last_progress_notify = Some(now);
                 }
+                should_notify
             }
         }
     }
@@ -574,14 +602,13 @@ impl LauncherApp {
         self.download = DownloadUi {
             active: true,
             paused: false,
+            cancelling: false,
             control: Some(control.clone()),
             progress: DownloadProgress::default(),
             recent: Vec::new(),
+            last_progress_notify: None,
         };
-        self.set_notice(
-            NoticeKind::Info,
-            format!("正在安装 Minecraft {}，下载已开始…", record.version_id),
-        );
+        self.notice = None;
 
         let services = self.services.clone();
         let tx = self.event_tx.clone();
@@ -605,7 +632,10 @@ impl LauncherApp {
                 .installer()
                 .install_version(request, control, Some(download_tx))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| match error {
+                    launcher_core::CoreError::Cancelled => TaskError::Cancelled,
+                    other => TaskError::Message(other.to_string()),
+                });
             forward.abort();
             let _ = tx.send(UiEvent::InstallFinished {
                 instance_id,
@@ -950,6 +980,9 @@ impl LauncherApp {
     }
 
     fn toggle_download_pause(&mut self, cx: &mut Context<Self>) {
+        if self.download.cancelling {
+            return;
+        }
         let Some(control) = &self.download.control else {
             return;
         };
@@ -966,9 +999,14 @@ impl LauncherApp {
     }
 
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if self.download.cancelling {
+            return;
+        }
         if let Some(control) = &self.download.control {
             control.cancel();
-            self.set_notice(NoticeKind::Info, "已取消下载任务，已下载分片会保留以便续传");
+            self.download.cancelling = true;
+            self.download.paused = false;
+            self.set_notice(NoticeKind::Info, "正在取消下载，已下载分片会保留以便续传…");
         }
         cx.notify();
     }
@@ -1202,11 +1240,11 @@ impl LauncherApp {
     }
 
     fn render_download_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.download.active && self.download.progress.total_files == 0 {
+        if !self.download.active {
             return None;
         }
-        let muted = cx.theme().muted;
         let muted_fg = cx.theme().muted_foreground;
+        let track = cx.theme().border;
         let primary = cx.theme().primary;
         let progress = self.download.progress;
         let fraction = if progress.bytes_total == 0 {
@@ -1214,61 +1252,100 @@ impl LauncherApp {
         } else {
             (progress.bytes_downloaded as f32 / progress.bytes_total as f32).clamp(0.0, 1.0)
         };
-        let fill_width = 300.0 * fraction;
-        let mut card = Self::card(cx)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().font_bold().child(if self.download.paused {
-                        "下载任务（已暂停）"
-                    } else {
-                        "下载任务"
-                    }))
-                    .child(div().text_sm().text_color(muted_fg).child(format!(
-                        "{} / {} 个文件 · {} / {} · {}",
-                        progress.completed_files,
-                        progress.total_files,
-                        format_bytes(progress.bytes_downloaded),
-                        format_bytes(progress.bytes_total),
-                        format_speed(progress.speed_bps)
-                    ))),
+        let visual_fraction = if progress.bytes_downloaded > 0 {
+            fraction.max(0.004)
+        } else {
+            0.0
+        };
+        let percentage = fraction * 100.0;
+        let has_progress = progress.total_files > 0;
+        let title = if self.download.cancelling {
+            "正在取消下载任务…"
+        } else if self.download.paused {
+            "下载任务（已暂停）"
+        } else if !has_progress {
+            "准备安装…"
+        } else {
+            "下载任务"
+        };
+        let subtitle = if has_progress {
+            format!(
+                "{} / {} 个文件 · {} / {} · {:.1}% · {}",
+                progress.completed_files,
+                progress.total_files,
+                format_bytes(progress.bytes_downloaded),
+                format_bytes(progress.bytes_total),
+                percentage,
+                format_speed(progress.speed_bps)
             )
-            .child(
-                div()
-                    .w(px(300.))
-                    .h(px(8.))
-                    .rounded_full()
-                    .bg(muted)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(fill_width.max(0.0)))
-                            .h_full()
-                            .rounded_full()
-                            .bg(primary),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("download-toggle")
-                            .secondary()
-                            .label(if self.download.paused {
-                                "继续"
-                            } else {
-                                "暂停"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_download_pause(cx))),
-                    )
-                    .child(
-                        Button::new("download-cancel")
-                            .danger()
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_download(cx))),
-                    ),
-            );
+        } else if self.download.cancelling {
+            "正在终止元数据与准备工作…".into()
+        } else if self.download.paused {
+            "准备阶段已暂停，点击继续后恢复。".into()
+        } else {
+            "正在解析版本、Java Runtime 与下载清单…".into()
+        };
+
+        let mut card =
+            Self::card(cx)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(div().font_bold().child(title))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("download-toggle")
+                                        .secondary()
+                                        .label(if self.download.paused {
+                                            "继续"
+                                        } else {
+                                            "暂停"
+                                        })
+                                        .disabled(self.download.cancelling)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_download_pause(cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("download-cancel")
+                                        .danger()
+                                        .label(if self.download.cancelling {
+                                            "取消中…"
+                                        } else {
+                                            "取消"
+                                        })
+                                        .disabled(self.download.cancelling)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.cancel_download(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_sm().text_color(muted_fg).child(subtitle))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(10.))
+                                .rounded_full()
+                                .bg(track)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(relative(visual_fraction))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(primary),
+                                ),
+                        ),
+                );
         if !self.download.recent.is_empty() {
             card = card.child(
                 v_flex().gap_1().children(
@@ -1284,6 +1361,7 @@ impl LauncherApp {
         }
         Some(card.into_any_element())
     }
+
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             Page::Home => self.render_home(cx),

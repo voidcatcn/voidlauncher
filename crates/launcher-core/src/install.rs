@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -270,13 +271,17 @@ impl Installer {
         events: Option<tokio::sync::mpsc::UnboundedSender<DownloadEvent>>,
     ) -> Result<InstalledVersion> {
         request.layout_game_dirs()?;
-        let (summary, metadata) = self
-            .resolve_version(
+        control.wait_active().await?;
+        let (summary, metadata) = cancellable(
+            &control,
+            self.resolve_version(
                 &request.version_id,
                 &request.cache_dir,
                 request.force_metadata_refresh,
-            )
-            .await?;
+            ),
+        )
+        .await?;
+        control.wait_active().await?;
         if summary.id != metadata.id {
             return Err(CoreError::UnsupportedMetadata(format!(
                 "manifest id {} does not match metadata id {}",
@@ -374,9 +379,11 @@ impl Installer {
                 None
             };
 
-        let runtime_plan = self
-            .prepare_runtime(&metadata, &request.layout, &platform, &mut plan)
-            .await?;
+        let runtime_plan = cancellable(
+            &control,
+            self.prepare_runtime(&metadata, &request.layout, &platform, &mut plan, &control),
+        )
+        .await?;
 
         let manager = DownloadManager::new(self.network.clone(), self.download_options.clone());
         if !plan.requests.is_empty() {
@@ -542,6 +549,17 @@ impl DownloadPlan {
     }
 }
 
+async fn cancellable<T>(
+    control: &DownloadControl,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let token = control.cancellation_token();
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(CoreError::Cancelled),
+        result = future => result,
+    }
+}
 fn is_recent(path: &Path, ttl: Duration) -> bool {
     std::fs::metadata(path)
         .and_then(|metadata| metadata.modified())
@@ -632,6 +650,7 @@ impl Installer {
         layout: &ContentLayout,
         platform: &PlatformInfo,
         plan: &mut DownloadPlan,
+        control: &DownloadControl,
     ) -> Result<RuntimeInstallPlan> {
         let Some(java) = metadata.java_version.as_ref() else {
             return Ok(RuntimeInstallPlan::default());
@@ -660,9 +679,10 @@ impl Installer {
             }
         }
 
+        control.wait_active().await?;
         let all_url = &self.network.endpoints().java_runtime_all_url;
         let index: HashMap<String, HashMap<String, Vec<RuntimeIndexEntry>>> =
-            self.network.fetch_json(all_url).await?;
+            cancellable(control, self.network.fetch_json(all_url)).await?;
         let Some(entry) = index
             .get(&platform_key)
             .and_then(|components| components.get(&java.component))
@@ -676,11 +696,17 @@ impl Installer {
             return Ok(RuntimeInstallPlan::default());
         };
 
+        control.wait_active().await?;
         let manifest_checksum = Checksum::Sha1(entry.manifest.sha1.clone());
-        let manifest_bytes = self
-            .network
-            .fetch_verified(&entry.manifest.url, &manifest_checksum, entry.manifest.size)
-            .await?;
+        let manifest_bytes = cancellable(
+            control,
+            self.network.fetch_verified(
+                &entry.manifest.url,
+                &manifest_checksum,
+                entry.manifest.size,
+            ),
+        )
+        .await?;
         let manifest: RuntimeManifest = serde_json::from_slice(&manifest_bytes)?;
         let runtime_root = layout.runtime_dir(&java.component, &entry.version.name);
         std::fs::create_dir_all(&runtime_root)?;

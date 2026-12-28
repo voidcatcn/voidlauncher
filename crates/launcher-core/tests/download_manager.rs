@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use launcher_core::download::{DownloadControl, DownloadManager, DownloadOptions, DownloadRequest};
 use launcher_core::model::{Checksum, DownloadCategory};
@@ -22,6 +23,7 @@ struct ServerState {
     support_ranges: bool,
     failures_remaining: AtomicUsize,
     failure_status: u16,
+    stall_body: AtomicBool,
 }
 
 impl TestServer {
@@ -34,6 +36,7 @@ impl TestServer {
             support_ranges,
             failures_remaining: AtomicUsize::new(0),
             failure_status: 429,
+            stall_body: AtomicBool::new(false),
         });
         let requests = Arc::new(AtomicUsize::new(0));
         let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -64,6 +67,10 @@ impl TestServer {
     fn fail_first(&self, count: usize, status: u16) {
         self.state.failures_remaining.store(count, Ordering::SeqCst);
         let _ = status;
+    }
+
+    fn stall_body_after_first_chunk(&self) {
+        self.state.stall_body.store(true, Ordering::SeqCst);
     }
 }
 
@@ -140,7 +147,15 @@ async fn handle_connection(
         }
     );
     let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.write_all(&state.body).await;
+    if state.stall_body.load(Ordering::SeqCst) {
+        let split = state.body.len().min(64 * 1024);
+        let _ = stream.write_all(&state.body[..split]).await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let _ = stream.write_all(&state.body[split..]).await;
+    } else {
+        let _ = stream.write_all(&state.body).await;
+    }
 }
 
 fn parse_range(value: &str, total: usize) -> Option<(u64, u64)> {
@@ -418,4 +433,55 @@ async fn paused_download_waits_until_resumed_and_can_be_cancelled() {
         .await
         .expect_err("must cancel");
     assert!(matches!(error, launcher_core::CoreError::Cancelled));
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_a_stalled_response_promptly() {
+    let body = vec![9u8; 256 * 1024];
+    let server = TestServer::start(body.clone(), false).await;
+    server.stall_body_after_first_chunk();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let destination = dir.path().join("stalled.bin");
+    let part = dir.path().join("stalled.bin.part");
+    let manager = DownloadManager::new(network(), DownloadOptions::default());
+    let control = DownloadControl::new();
+    let download_control = control.clone();
+    let request = DownloadRequest {
+        id: "stalled".into(),
+        urls: vec![server.base_url.clone()],
+        destination,
+        checksum: Checksum::Sha1(sha1_hex(&body)),
+        size: Some(body.len() as u64),
+        category: DownloadCategory::Other,
+    };
+    let task = tokio::spawn(async move {
+        manager
+            .download_all(vec![request], download_control, None)
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let started = tokio::fs::metadata(&part)
+            .await
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false);
+        if started {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stalled response did not begin streaming"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cancel_started = Instant::now();
+    control.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("cancellation must interrupt the stalled stream")
+        .expect("join download task");
+    assert!(matches!(result, Err(launcher_core::CoreError::Cancelled)));
+    assert!(cancel_started.elapsed() < Duration::from_secs(1));
 }

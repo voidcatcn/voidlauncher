@@ -133,6 +133,18 @@ struct DownloadControlInner {
     notify: tokio::sync::Notify,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlSignal {
+    Paused,
+    Cancelled,
+}
+
+enum SendOutcome {
+    Response(reqwest::Response),
+    Paused,
+    Cancelled,
+}
+
 impl Default for DownloadControl {
     fn default() -> Self {
         Self::new()
@@ -152,6 +164,7 @@ impl DownloadControl {
 
     pub fn pause(&self) {
         self.inner.paused.store(true, Ordering::SeqCst);
+        self.inner.notify.notify_waiters();
     }
 
     pub fn resume(&self) {
@@ -176,20 +189,50 @@ impl DownloadControl {
         self.inner.cancelled.clone()
     }
 
-    async fn wait_active(&self) -> Result<(), CoreError> {
+    pub(crate) async fn wait_active(&self) -> Result<(), CoreError> {
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
             if !self.is_paused() {
                 return Ok(());
             }
-            tokio::select! {
-                _ = notified => {}
-                _ = self.inner.cancelled.cancelled() => return Err(CoreError::Cancelled),
-            }
+            notified.await;
         }
+    }
+
+    async fn wait_for_stop(&self) -> ControlSignal {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return ControlSignal::Cancelled;
+            }
+            if self.is_paused() {
+                return ControlSignal::Paused;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn send_with_control(
+    builder: reqwest::RequestBuilder,
+    control: &DownloadControl,
+) -> std::result::Result<SendOutcome, reqwest::Error> {
+    let stop = control.wait_for_stop();
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        signal = &mut stop => Ok(match signal {
+            ControlSignal::Paused => SendOutcome::Paused,
+            ControlSignal::Cancelled => SendOutcome::Cancelled,
+        }),
+        response = builder.send() => Ok(SendOutcome::Response(response?)),
     }
 }
 
@@ -219,6 +262,7 @@ impl DownloadManager {
         if requests.is_empty() {
             return Ok(DownloadSummary::default());
         }
+        control.wait_active().await?;
         requests.retain(|request| !request.destination.as_os_str().is_empty());
         requests.sort_by_key(|request| request.category.priority());
 
@@ -247,6 +291,7 @@ impl DownloadManager {
         };
         let mut index = 0;
         while index < requests.len() {
+            control.wait_active().await?;
             let priority = requests[index].category.priority();
             let end = requests[index..]
                 .iter()
@@ -659,13 +704,17 @@ async fn probe_range(
     if control.is_paused() {
         return Err(ProbeFailure::Paused);
     }
-    let response = network
-        .client()
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .map_err(|error| ProbeFailure::Error(Failure::from_core(CoreError::Http(error))))?;
+    let builder = network.client().get(url).header(RANGE, "bytes=0-0");
+    let response = match send_with_control(builder, control).await {
+        Ok(SendOutcome::Response(response)) => response,
+        Ok(SendOutcome::Paused) => return Err(ProbeFailure::Paused),
+        Ok(SendOutcome::Cancelled) => return Err(ProbeFailure::Cancelled),
+        Err(error) => {
+            return Err(ProbeFailure::Error(Failure::from_core(CoreError::Http(
+                error,
+            ))));
+        }
+    };
 
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {
@@ -855,10 +904,16 @@ async fn stream_chunk_once(
         builder = builder.header(RANGE, format!("bytes={start}-{end}"));
     }
 
-    let response = builder
-        .send()
-        .await
-        .map_err(|error| ChunkStreamFailure::Failure(Failure::from_core(CoreError::Http(error))))?;
+    let response = match send_with_control(builder, control).await {
+        Ok(SendOutcome::Response(response)) => response,
+        Ok(SendOutcome::Paused) => return Err(ChunkStreamFailure::ControlPaused),
+        Ok(SendOutcome::Cancelled) => return Err(ChunkStreamFailure::ControlCancelled),
+        Err(error) => {
+            return Err(ChunkStreamFailure::Failure(Failure::from_core(
+                CoreError::Http(error),
+            )));
+        }
+    };
 
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {
@@ -915,20 +970,27 @@ async fn stream_chunk_once(
     };
 
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if control.is_cancelled() {
-            file.flush().await?;
-            return Err(ChunkStreamFailure::ControlCancelled);
+    let stop = control.wait_for_stop();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            biased;
+            signal = &mut stop => {
+                file.flush().await?;
+                return Err(match signal {
+                    ControlSignal::Paused => ChunkStreamFailure::ControlPaused,
+                    ControlSignal::Cancelled => ChunkStreamFailure::ControlCancelled,
+                });
+            }
+            chunk = stream.next() => {
+                let Some(chunk) = chunk else { break; };
+                let bytes = chunk.map_err(|error| {
+                    ChunkStreamFailure::Failure(Failure::from_core(CoreError::Http(error)))
+                })?;
+                file.write_all(&bytes).await?;
+                task.add_bytes(bytes.len() as u64);
+            }
         }
-        if control.is_paused() {
-            file.flush().await?;
-            return Err(ChunkStreamFailure::ControlPaused);
-        }
-        let bytes = chunk.map_err(|error| {
-            ChunkStreamFailure::Failure(Failure::from_core(CoreError::Http(error)))
-        })?;
-        file.write_all(&bytes).await?;
-        task.add_bytes(bytes.len() as u64);
     }
     file.flush().await?;
     file.sync_all().await?;
@@ -1101,9 +1163,16 @@ async fn stream_single_once(
             .header(IF_RANGE, existing_validator.as_deref().unwrap_or_default());
     }
 
-    let response = builder.send().await.map_err(|error| {
-        SingleStreamFailure::Failure(Failure::from_core(CoreError::Http(error)))
-    })?;
+    let response = match send_with_control(builder, control).await {
+        Ok(SendOutcome::Response(response)) => response,
+        Ok(SendOutcome::Paused) => return Err(SingleStreamFailure::ControlPaused),
+        Ok(SendOutcome::Cancelled) => return Err(SingleStreamFailure::ControlCancelled),
+        Err(error) => {
+            return Err(SingleStreamFailure::Failure(Failure::from_core(
+                CoreError::Http(error),
+            )));
+        }
+    };
 
     let append;
     let response_total;
@@ -1202,21 +1271,28 @@ async fn stream_single_once(
 
     let mut received = 0u64;
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if control.is_cancelled() {
-            file.flush().await?;
-            return Err(SingleStreamFailure::ControlCancelled);
+    let stop = control.wait_for_stop();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            biased;
+            signal = &mut stop => {
+                file.flush().await?;
+                return Err(match signal {
+                    ControlSignal::Paused => SingleStreamFailure::ControlPaused,
+                    ControlSignal::Cancelled => SingleStreamFailure::ControlCancelled,
+                });
+            }
+            chunk = stream.next() => {
+                let Some(chunk) = chunk else { break; };
+                let bytes = chunk.map_err(|error| {
+                    SingleStreamFailure::Failure(Failure::from_core(CoreError::Http(error)))
+                })?;
+                file.write_all(&bytes).await?;
+                received += bytes.len() as u64;
+                task.update_absolute(existing + received);
+            }
         }
-        if control.is_paused() {
-            file.flush().await?;
-            return Err(SingleStreamFailure::ControlPaused);
-        }
-        let bytes = chunk.map_err(|error| {
-            SingleStreamFailure::Failure(Failure::from_core(CoreError::Http(error)))
-        })?;
-        file.write_all(&bytes).await?;
-        received += bytes.len() as u64;
-        task.update_absolute(existing + received);
     }
     file.flush().await?;
     file.sync_all().await?;
