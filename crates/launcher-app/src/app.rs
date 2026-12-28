@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,7 @@ struct FormInputs {
     instance_name: Entity<InputState>,
     version_id: Entity<InputState>,
     version_search: Entity<InputState>,
+    minecraft_root: Entity<InputState>,
     memory: Entity<InputState>,
     jvm_args: Entity<InputState>,
     offline_name: Entity<InputState>,
@@ -144,6 +145,7 @@ pub struct LauncherApp {
     instances: InstancesFile,
     sessions: HashMap<String, AuthSession>,
     page: Page,
+    onboarding_open: bool,
     inputs: FormInputs,
     // UI state
     versions: Vec<VersionSummary>,
@@ -188,6 +190,8 @@ impl LauncherApp {
             }
         });
 
+        let initial_minecraft_root = settings.effective_minecraft_root(&paths);
+        let initial_minecraft_root = initial_minecraft_root.to_string_lossy().into_owned();
         let version_search = text_input(window, cx, "搜索版本 ID，例如 1.21.4", "");
         let version_search_subscription = cx.subscribe_in(
             &version_search,
@@ -202,6 +206,12 @@ impl LauncherApp {
             instance_name: text_input(window, cx, "例如：原版生存", ""),
             version_id: text_input(window, cx, "例如：1.21.4 或快照 ID", ""),
             version_search,
+            minecraft_root: text_input(
+                window,
+                cx,
+                "例如：D:/Minecraft/.minecraft",
+                &initial_minecraft_root,
+            ),
             memory: text_input(
                 window,
                 cx,
@@ -231,6 +241,7 @@ impl LauncherApp {
             .first()
             .map(|instance| instance.id.clone());
         let theme = settings.theme;
+        let onboarding_open = !settings.onboarding_completed;
         apply_theme(theme, Some(window), cx);
         let warmup_services = services.clone();
         let warmup_tx = event_tx.clone();
@@ -251,6 +262,7 @@ impl LauncherApp {
             instances,
             sessions: HashMap::new(),
             page: Page::Home,
+            onboarding_open,
             inputs,
             versions: Vec::new(),
             versions_loaded: false,
@@ -557,15 +569,15 @@ impl LauncherApp {
             Utc::now().timestamp_millis(),
             self.instances.instances.len()
         );
+        let game_base = self.settings.effective_minecraft_root(&self.paths);
         let (mode, content_root, game_dir) = if self.instance_isolated {
             (
                 GameDirectoryMode::Isolated,
                 self.paths.data_dir().join("content"),
-                self.paths.default_game_root().join("instances").join(&id),
+                game_base.join("instances").join(&id),
             )
         } else {
-            let game_dir = self.paths.default_game_root();
-            (GameDirectoryMode::Shared, game_dir.clone(), game_dir)
+            (GameDirectoryMode::Shared, game_base.clone(), game_base)
         };
         let jvm_args = split_arguments(&input_value(&self.inputs.jvm_args, cx));
         let record = InstanceRecord {
@@ -957,7 +969,7 @@ impl LauncherApp {
         cx.notify();
     }
 
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let concurrency = match input_value(&self.inputs.concurrency, cx).parse::<usize>() {
             Ok(value) if (1..=32).contains(&value) => value,
             _ => {
@@ -966,14 +978,27 @@ impl LauncherApp {
                 return;
             }
         };
+        let root = match normalize_minecraft_root(&input_value(&self.inputs.minecraft_root, cx)) {
+            Ok(root) => root,
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, error);
+                cx.notify();
+                return;
+            }
+        };
         let client_id = input_value(&self.inputs.msa_client_id, cx);
         self.settings.download_concurrency = concurrency;
+        self.settings.minecraft_root = Some(root.clone());
         self.settings.msa_client_id = (!client_id.is_empty()).then_some(client_id);
         if let Err(error) = save_settings(self.paths.settings_file(), &self.settings) {
             self.set_notice(NoticeKind::Error, format!("设置保存失败：{error}"));
             cx.notify();
             return;
         }
+        let root_text = root.to_string_lossy().into_owned();
+        self.inputs.minecraft_root.update(cx, |state, cx| {
+            state.set_value(root_text, window, cx);
+        });
         match LauncherServices::new(self.paths.clone(), self.credentials.clone(), &self.settings) {
             Ok(services) => {
                 self.services = services;
@@ -981,6 +1006,33 @@ impl LauncherApp {
             }
             Err(error) => self.set_notice(NoticeKind::Error, format!("服务重建失败：{error}")),
         }
+        cx.notify();
+    }
+
+    fn finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = match normalize_minecraft_root(&input_value(&self.inputs.minecraft_root, cx)) {
+            Ok(root) => root,
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, error);
+                cx.notify();
+                return;
+            }
+        };
+        let mut updated = self.settings.clone();
+        updated.minecraft_root = Some(root.clone());
+        updated.onboarding_completed = true;
+        if let Err(error) = save_settings(self.paths.settings_file(), &updated) {
+            self.set_notice(NoticeKind::Error, format!("首次设置保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        self.settings = updated;
+        let root_text = root.to_string_lossy().into_owned();
+        self.inputs.minecraft_root.update(cx, |state, cx| {
+            state.set_value(root_text, window, cx);
+        });
+        self.onboarding_open = false;
+        self.notice = None;
         cx.notify();
     }
 
@@ -2262,7 +2314,7 @@ impl LauncherApp {
             });
 
         let settings_card = Self::card(cx)
-            .child(div().text_lg().font_bold().child("下载与认证"))
+            .child(div().text_lg().font_bold().child("启动器设置"))
             .child(
                 h_flex().gap_3().items_end().flex_wrap()
                     .child(labeled_input("全局连接数（1–32）", &self.inputs.concurrency, 190.))
@@ -2277,7 +2329,7 @@ impl LauncherApp {
                     ),
             )
             .child(div().text_xs().text_color(muted_fg).child(
-                "镜像只用于具有可信校验和的文件；校验失败会自动切回官方源。认证与修改类请求永不经过镜像。",
+                "镜像只用于具有可信校验和的文件；失败切回官方源时会显式告警。认证与修改类请求永不经过镜像。",
             ))
             .child(
                 v_flex().gap_2()
@@ -2285,6 +2337,20 @@ impl LauncherApp {
                     .child(theme_buttons),
             )
             .child(
+                v_flex()
+                    .gap_1()
+                    .child(labeled_input(
+                        "Minecraft 位置",
+                        &self.inputs.minecraft_root,
+                        520.,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("仅影响之后创建的实例；已有实例目录不会移动。"),
+                    ),
+            )            .child(
                 labeled_input(
                     "Microsoft OAuth 客户端 ID（Azure 应用注册）",
                     &self.inputs.msa_client_id,
@@ -2296,7 +2362,7 @@ impl LauncherApp {
                     Button::new("settings-save")
                         .primary()
                         .label("保存并应用")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
                 ),
             );
 
@@ -2363,8 +2429,8 @@ impl LauncherApp {
     }
 }
 
-impl Render for LauncherApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl LauncherApp {
+    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let notice = self.render_notice(cx);
@@ -2385,6 +2451,136 @@ impl Render for LauncherApp {
                     .when_some(notice, |column, notice| column.child(notice))
                     .child(div().flex_1().min_h_0().child(page)),
             )
+            .into_any_element()
+    }
+
+    fn render_onboarding(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let background = cx.theme().background;
+        let foreground = cx.theme().foreground;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let primary_foreground = cx.theme().primary_foreground;
+        let danger = cx.theme().danger;
+        let default_root = self
+            .paths
+            .default_game_root()
+            .to_string_lossy()
+            .into_owned();
+
+        let mut card = Self::card(cx)
+            .max_w(px(720.))
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .h(px(48.))
+                            .rounded(px(14.))
+                            .bg(primary)
+                            .text_color(primary_foreground)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xl()
+                            .font_bold()
+                            .child("V"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_bold()
+                                    .child("欢迎使用 Void Launcher"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child("先设置 Minecraft 文件位置，只需这一步即可开始。"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted_fg)
+                    .child(
+                        "共享 .minecraft 模式会直接使用此目录；实例隔离模式会在其下创建 instances/<实例 ID>。已有文件不会被移动。",
+                    ),
+            )
+            .child(labeled_input(
+                "Minecraft 位置",
+                &self.inputs.minecraft_root,
+                620.,
+            ));
+
+        if let Some(notice) = &self.notice {
+            if notice.kind == NoticeKind::Error {
+                card = card.child(
+                    div()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(danger)
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(foreground)
+                        .child(notice.text.clone()),
+                );
+            }
+        }
+
+        let card = card.child(
+            h_flex()
+                .gap_3()
+                .pt_2()
+                .flex_wrap()
+                .child(
+                    Button::new("onboarding-default-root")
+                        .secondary()
+                        .label("使用默认位置")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let value = default_root.clone();
+                            this.inputs.minecraft_root.update(cx, |state, cx| {
+                                state.set_value(value, window, cx);
+                            });
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("onboarding-complete")
+                        .primary()
+                        .label("完成并进入启动器")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.finish_onboarding(window, cx)),
+                        ),
+                ),
+        );
+
+        v_flex()
+            .size_full()
+            .bg(background)
+            .text_color(foreground)
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(card)
+            .into_any_element()
+    }
+}
+
+impl Render for LauncherApp {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.onboarding_open {
+            self.render_onboarding(cx)
+        } else {
+            self.render_main(cx)
+        }
     }
 }
 
@@ -2467,6 +2663,21 @@ fn format_speed(bytes_per_second: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_second))
 }
 
+fn normalize_minecraft_root(raw: &str) -> std::result::Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return Err("Minecraft 位置不能为空。".into());
+    }
+    let path = PathBuf::from(trimmed);
+    let absolute =
+        std::path::absolute(&path).map_err(|error| format!("无法解析 Minecraft 位置：{error}"))?;
+    std::fs::create_dir_all(&absolute)
+        .map_err(|error| format!("无法创建目录 {}：{error}", absolute.display()))?;
+    if !absolute.is_dir() {
+        return Err(format!("{} 不是目录。", absolute.display()));
+    }
+    Ok(absolute)
+}
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_owned();

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use launcher_platform::PlatformInfo;
+use launcher_platform::{AppPaths, PlatformInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
@@ -28,6 +28,10 @@ pub struct LauncherSettings {
     pub language: String,
     pub theme: ThemePreference,
     pub msa_client_id: Option<String>,
+    #[serde(default)]
+    pub minecraft_root: Option<PathBuf>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for LauncherSettings {
@@ -42,6 +46,8 @@ impl Default for LauncherSettings {
             language: "zh-CN".into(),
             theme: ThemePreference::System,
             msa_client_id: None,
+            minecraft_root: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -55,6 +61,12 @@ impl LauncherSettings {
             settings.default_min_memory_mb = 512.min(settings.default_max_memory_mb);
         }
         settings
+    }
+
+    pub fn effective_minecraft_root(&self, paths: &AppPaths) -> PathBuf {
+        self.minecraft_root
+            .clone()
+            .unwrap_or_else(|| paths.default_game_root())
     }
 }
 
@@ -268,6 +280,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_settings_without_oobe_fields_require_first_run_setup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "schema_version": 1,
+                "download_concurrency": 8,
+                "use_bmclapi": false,
+                "default_java_path": null,
+                "default_min_memory_mb": 512,
+                "default_max_memory_mb": 2048,
+                "language": "zh-CN",
+                "theme": "system",
+                "msa_client_id": null
+            }"#,
+        )
+        .expect("write legacy settings");
+        let platform = PlatformInfo {
+            os: launcher_platform::OsKind::Linux,
+            arch: launcher_platform::ArchKind::X86_64,
+            os_version: None,
+            total_memory_bytes: 0,
+        };
+        let loaded = load_settings(&path, &platform).expect("load legacy settings");
+        assert!(loaded.minecraft_root.is_none());
+        assert!(!loaded.onboarding_completed);
+    }
+    #[test]
     fn settings_round_trip_and_accounts_follow_active_rules() {
         let dir = tempfile::tempdir().expect("tempdir");
         let settings_path = dir.path().join("settings.json");
@@ -280,9 +321,13 @@ mod tests {
         let mut settings = LauncherSettings::default_for(&platform);
         assert_eq!(settings.default_max_memory_mb, 2048);
         settings.download_concurrency = 12;
+        settings.minecraft_root = Some(dir.path().join("custom-minecraft"));
+        settings.onboarding_completed = true;
         save_settings(&settings_path, &settings).expect("save");
         let loaded = load_settings(&settings_path, &platform).expect("load");
         assert_eq!(loaded.download_concurrency, 12);
+        assert_eq!(loaded.minecraft_root, settings.minecraft_root);
+        assert!(loaded.onboarding_completed);
 
         let mut accounts = AccountsFile::default();
         let account = AccountRecord {
