@@ -188,7 +188,7 @@ impl LauncherApp {
             offline_name: text_input(window, cx, "3–16 位字母、数字或下划线", ""),
             ygg_server: text_input(window, cx, "https://example.com/api/yggdrasil", ""),
             ygg_username: text_input(window, cx, "邮箱或用户名", ""),
-            ygg_password: text_input(window, cx, "密码", ""),
+            ygg_password: password_input(window, cx, "密码"),
             msa_client_id: text_input(
                 window,
                 cx,
@@ -407,6 +407,16 @@ fn text_input(
     if !initial.is_empty() {
         state.update(cx, |state, cx| state.set_value(initial, window, cx));
     }
+    state
+}
+
+fn password_input(
+    window: &mut Window,
+    cx: &mut Context<LauncherApp>,
+    placeholder: &'static str,
+) -> Entity<InputState> {
+    let state = text_input(window, cx, placeholder, "");
+    state.update(cx, |state, cx| state.set_masked(true, window, cx));
     state
 }
 
@@ -908,12 +918,12 @@ impl LauncherApp {
     fn card(cx: &Context<Self>) -> Div {
         let border = cx.theme().border;
         let popover = cx.theme().popover;
-        let radius = cx.theme().radius;
+
         div()
             .w_full()
             .p_5()
             .gap_3()
-            .rounded(radius)
+            .rounded(px(12.))
             .border_1()
             .border_color(border)
             .bg(popover)
@@ -926,7 +936,13 @@ impl LauncherApp {
         let active_account = self
             .accounts
             .active()
-            .map(|account| format!("{} · {:?}", account.username, account.kind))
+            .map(|account| {
+                format!(
+                    "{} · {}",
+                    account.username,
+                    account_kind_label(account.kind)
+                )
+            })
             .unwrap_or_else(|| "尚未登录".into());
         let download_text = if self.download.active {
             if self.download.paused {
@@ -951,6 +967,7 @@ impl LauncherApp {
                 .active(current == page)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.page = page;
+                    this.notice = None;
                     cx.notify();
                 }))
         };
@@ -1042,28 +1059,149 @@ impl LauncherApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .when(self.versions_loading, |row| {
-                        row.child(div().text_sm().text_color(muted_fg).child("正在刷新版本…"))
-                    })
                     .child(
                         Button::new("header-refresh-versions")
                             .secondary()
-                            .label("刷新版本")
+                            .label(if self.versions_loading {
+                                "刷新中…"
+                            } else {
+                                "刷新版本"
+                            })
+                            .disabled(self.versions_loading)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
                     )
-                    .child(
-                        Button::new("header-open-settings")
-                            .ghost()
-                            .label("设置")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Settings;
-                                cx.notify();
-                            })),
-                    ),
+                    .when(self.page != Page::Settings, |row| {
+                        row.child(
+                            Button::new("header-open-settings")
+                                .ghost()
+                                .label("设置")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = Page::Settings;
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
+    fn render_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let notice = self.notice.as_ref()?;
+        let color = match notice.kind {
+            NoticeKind::Info => cx.theme().primary,
+            NoticeKind::Success => cx.theme().success,
+            NoticeKind::Error => cx.theme().danger,
+        };
+        Some(
+            div()
+                .mx_6()
+                .mt_4()
+                .px_4()
+                .py_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color)
+                .bg(cx.theme().popover)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().size_2().rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(notice.text.clone()),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_download_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.download.active && self.download.progress.total_files == 0 {
+            return None;
+        }
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let progress = self.download.progress;
+        let fraction = if progress.bytes_total == 0 {
+            0.0
+        } else {
+            (progress.bytes_downloaded as f32 / progress.bytes_total as f32).clamp(0.0, 1.0)
+        };
+        let fill_width = 300.0 * fraction;
+        let mut card = Self::card(cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_bold().child(if self.download.paused {
+                        "下载任务（已暂停）"
+                    } else {
+                        "下载任务"
+                    }))
+                    .child(div().text_sm().text_color(muted_fg).child(format!(
+                        "{} / {} 个文件 · {} / {} · {}",
+                        progress.completed_files,
+                        progress.total_files,
+                        format_bytes(progress.bytes_downloaded),
+                        format_bytes(progress.bytes_total),
+                        format_speed(progress.speed_bps)
+                    ))),
+            )
+            .child(
+                div()
+                    .w(px(300.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(muted)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(fill_width.max(0.0)))
+                            .h_full()
+                            .rounded_full()
+                            .bg(primary),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("download-toggle")
+                            .secondary()
+                            .label(if self.download.paused {
+                                "继续"
+                            } else {
+                                "暂停"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_download_pause(cx))),
+                    )
+                    .child(
+                        Button::new("download-cancel")
+                            .danger()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_download(cx))),
+                    ),
+            );
+        if !self.download.recent.is_empty() {
+            card = card.child(
+                v_flex().gap_1().children(
+                    self.download
+                        .recent
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .rev()
+                        .map(|line| div().text_xs().text_color(muted_fg).child(line.clone())),
+                ),
+            );
+        }
+        Some(card.into_any_element())
+    }
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             Page::Home => self.render_home(cx),
@@ -1077,7 +1215,7 @@ impl LauncherApp {
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
         let _popover = cx.theme().popover;
-        let primary = cx.theme().primary;
+
         let muted = cx.theme().muted;
         let muted_fg = cx.theme().muted_foreground;
         let success = cx.theme().success;
@@ -1175,6 +1313,7 @@ impl LauncherApp {
                         Button::new("home-refresh-log")
                             .secondary()
                             .label("刷新日志")
+                            .disabled(selected.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_selected_log(cx))),
                     )
                     .when(selected.is_none(), |row| {
@@ -1184,6 +1323,7 @@ impl LauncherApp {
                                 .label("创建实例")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.page = Page::Instances;
+                                    this.notice = None;
                                     cx.notify();
                                 })),
                         )
@@ -1192,101 +1332,7 @@ impl LauncherApp {
 
         let mut content = v_flex().w_full().gap_4().child(hero);
 
-        if let Some(notice) = &self.notice {
-            let color = match notice.kind {
-                NoticeKind::Info => primary,
-                NoticeKind::Success => success,
-                NoticeKind::Error => danger,
-            };
-            content = content.child(
-                div()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color)
-                    .text_color(color)
-                    .child(notice.text.clone()),
-            );
-        }
-
-        if self.download.active || self.download.progress.total_files > 0 {
-            let progress = self.download.progress;
-            let fraction = if progress.bytes_total == 0 {
-                0.0
-            } else {
-                (progress.bytes_downloaded as f32 / progress.bytes_total as f32).clamp(0.0, 1.0)
-            };
-            let fill_width = 300.0 * fraction;
-            let download_card = Self::card(cx)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().font_bold().child(if self.download.paused {
-                            "下载任务（已暂停）"
-                        } else {
-                            "下载任务"
-                        }))
-                        .child(div().text_sm().text_color(muted_fg).child(format!(
-                            "{} / {} 个文件 · {} / {} · {}",
-                            progress.completed_files,
-                            progress.total_files,
-                            format_bytes(progress.bytes_downloaded),
-                            format_bytes(progress.bytes_total),
-                            format_speed(progress.speed_bps)
-                        ))),
-                )
-                .child(
-                    div()
-                        .w(px(300.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(muted)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(fill_width.max(0.0)))
-                                .h_full()
-                                .rounded_full()
-                                .bg(primary),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("download-toggle")
-                                .secondary()
-                                .label(if self.download.paused {
-                                    "继续"
-                                } else {
-                                    "暂停"
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.toggle_download_pause(cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("download-cancel")
-                                .danger()
-                                .label("取消")
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_download(cx))),
-                        ),
-                );
-            let download_card =
-                if self.download.recent.is_empty() {
-                    download_card
-                } else {
-                    download_card.child(
-                        v_flex().gap_1().children(
-                            self.download.recent.iter().rev().take(4).rev().map(|line| {
-                                div().text_xs().text_color(muted_fg).child(line.clone())
-                            }),
-                        ),
-                    )
-                };
+        if let Some(download_card) = self.render_download_card(cx) {
             content = content.child(download_card);
         }
 
@@ -1390,7 +1436,12 @@ impl LauncherApp {
                     ),
             );
 
-        let mut page = v_flex().w_full().gap_4().child(form);
+        let download_card = self.render_download_card(cx);
+        let mut page = v_flex().w_full().gap_4();
+        if let Some(download_card) = download_card {
+            page = page.child(download_card);
+        }
+        page = page.child(form);
 
         if self.versions_loaded {
             let latest: Vec<VersionSummary> = self
@@ -1582,10 +1633,13 @@ impl LauncherApp {
         let muted_fg = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let border = cx.theme().border;
-        let release_count = self
+        let matching_count = self
             .versions
             .iter()
-            .filter(|version| version.version_type == "release" || self.show_snapshots)
+            .filter(|version| {
+                version.version_type == "release"
+                    || (self.show_snapshots && version.version_type == "snapshot")
+            })
             .count();
         let filtered: Vec<VersionSummary> = self
             .versions
@@ -1597,6 +1651,19 @@ impl LauncherApp {
             .take(120)
             .cloned()
             .collect();
+        let scope_label = if self.show_snapshots {
+            "正式版与快照版"
+        } else {
+            "仅正式版"
+        };
+        let summary = if self.versions_loaded {
+            format!(
+                "Mojang 官方清单 · {scope_label} · 显示 {} / {matching_count} 项",
+                filtered.len()
+            )
+        } else {
+            "从 Mojang 官方清单读取版本；成功后缓存到本地".into()
+        };
 
         let header = Self::card(cx).child(
             h_flex()
@@ -1607,36 +1674,16 @@ impl LauncherApp {
                     v_flex()
                         .gap_1()
                         .child(div().text_lg().font_bold().child("Minecraft 版本"))
-                        .child(div().text_sm().text_color(muted_fg).child(format!(
-                            "官方正式版与快照版 · 当前显示 {} / {} 项",
-                            filtered.len(),
-                            release_count
-                        ))),
+                        .child(div().text_sm().text_color(muted_fg).child(summary)),
                 )
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Checkbox::new("show-snapshots")
-                                .label("显示快照版")
-                                .checked(self.show_snapshots)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.show_snapshots = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("versions-refresh")
-                                .primary()
-                                .label(if self.versions_loading {
-                                    "刷新中…"
-                                } else {
-                                    "刷新"
-                                })
-                                .disabled(self.versions_loading)
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
-                        ),
+                    Checkbox::new("show-snapshots")
+                        .label("显示快照版")
+                        .checked(self.show_snapshots)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.show_snapshots = *checked;
+                            cx.notify();
+                        })),
                 ),
         );
 
@@ -1646,14 +1693,18 @@ impl LauncherApp {
                 Self::card(cx)
                     .child(div().font_bold().child("尚未载入版本列表"))
                     .child(div().text_sm().text_color(muted_fg).child(
-                        "点击右上角“刷新”从 Mojang 获取版本清单；成功后会缓存到本地，断网时继续使用缓存。",
+                        "点击右上角“刷新版本”从 Mojang 获取清单；成功后缓存到本地，断网时继续使用缓存。",
                     ))
                     .child(
-                        Button::new("versions-inline-refresh")
-                            .primary()
-                            .label("载入版本列表")
-                            .disabled(self.versions_loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
+                        h_flex().child(
+                            Button::new("versions-inline-refresh")
+                                .primary()
+                                .label("载入版本列表")
+                                .disabled(self.versions_loading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_versions(cx);
+                                })),
+                        ),
                     ),
             );
         } else if filtered.is_empty() {
@@ -1746,13 +1797,10 @@ impl LauncherApp {
         let success = cx.theme().success;
         let warning = cx.theme().warning;
 
-        let mut page = v_flex().w_full().gap_4();
-        page = page.child(
-            Self::card(cx)
-                .child(div().text_lg().font_bold().child("账户"))
-                .child(div().text_sm().text_color(muted_fg).child(
-                    "支持 Microsoft 正版、离线账户和 Yggdrasil / authlib-injector。令牌只写入系统凭据库；不可用时仅保留当前会话。",
-                )),
+        let mut page = v_flex().w_full().gap_4().child(
+            div().text_sm().text_color(muted_fg).child(
+                "支持 Microsoft 正版、离线账户和 Yggdrasil / authlib-injector。令牌只写入系统凭据库；不可用时仅保留当前会话。",
+            ),
         );
 
         if self.accounts.accounts.is_empty() {
@@ -1848,7 +1896,7 @@ impl LauncherApp {
                     .child(
                         h_flex().gap_3().flex_wrap()
                             .child(labeled_input("登录名（通常为邮箱）", &self.inputs.ygg_username, 250.))
-                            .child(labeled_input("密码", &self.inputs.ygg_password, 250.))
+                            .child(labeled_password_input("密码", &self.inputs.ygg_password, 250.))
                             .child(
                                 Button::new("account-login-yggdrasil")
                                     .primary()
@@ -1870,9 +1918,28 @@ impl LauncherApp {
             ))
             .when(!has_client_id, |card| {
                 card.child(
-                    div().text_sm().text_color(warning).child(
-                        "尚未配置 Azure 应用客户端 ID。请在设置页填写并保存后再登录。",
-                    ),
+                    div()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(warning)
+                        .px_3()
+                        .py_2()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_bold()
+                                        .child("尚未配置 Azure 应用客户端 ID"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child("请在设置页填写并保存后再登录。"),
+                                ),
+                        ),
                 )
             })
             .child(
@@ -1890,6 +1957,7 @@ impl LauncherApp {
                             .label("前往设置")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.page = Page::Settings;
+                                this.notice = None;
                                 cx.notify();
                             })),
                     ),
@@ -1979,19 +2047,12 @@ impl LauncherApp {
                 ),
             )
             .child(
-                h_flex().gap_2()
-                    .child(
-                        Button::new("settings-save")
-                            .primary()
-                            .label("保存并应用")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                    )
-                    .child(
-                        Button::new("settings-refresh-versions")
-                            .secondary()
-                            .label("刷新版本缓存")
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
-                    ),
+                h_flex().child(
+                    Button::new("settings-save")
+                        .primary()
+                        .label("保存并应用")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                ),
             );
 
         let info_card = Self::card(cx)
@@ -2061,6 +2122,7 @@ impl Render for LauncherApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
+        let notice = self.render_notice(cx);
         let sidebar = self.render_sidebar(cx);
         let header = self.render_header(cx);
         let page = self.render_page(cx);
@@ -2075,6 +2137,7 @@ impl Render for LauncherApp {
                     .flex_1()
                     .min_w_0()
                     .child(header)
+                    .when_some(notice, |column, notice| column.child(notice))
                     .child(div().flex_1().min_h_0().child(page)),
             )
     }
@@ -2085,7 +2148,20 @@ fn labeled_input(label: &'static str, input: &Entity<InputState>, width: f32) ->
         .w(px(width))
         .gap_1()
         .child(div().text_xs().child(label))
-        .child(Input::new(input))
+        .child(Input::new(input).aria_label(label))
+        .into_any_element()
+}
+
+fn labeled_password_input(
+    label: &'static str,
+    input: &Entity<InputState>,
+    width: f32,
+) -> AnyElement {
+    v_flex()
+        .w(px(width))
+        .gap_1()
+        .child(div().text_xs().child(label))
+        .child(Input::new(input).aria_label(label).mask_toggle())
         .into_any_element()
 }
 

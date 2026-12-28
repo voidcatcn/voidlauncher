@@ -22,3 +22,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[features]
+driver = ["gpui-kit/driver"]
