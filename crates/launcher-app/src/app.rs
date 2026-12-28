@@ -132,6 +132,7 @@ enum UiEvent {
         instance_id: String,
         status: GameStatus,
     },
+    MinecraftFolderPicked(PathBuf),
 }
 
 pub struct LauncherApp {
@@ -158,6 +159,7 @@ pub struct LauncherApp {
     download: DownloadUi,
     notice: Option<Notice>,
     pending_account_removal: Option<String>,
+    pending_minecraft_root: Option<PathBuf>,
     log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
@@ -274,6 +276,7 @@ impl LauncherApp {
             download: DownloadUi::default(),
             notice: None,
             pending_account_removal: None,
+            pending_minecraft_root: None,
             log_tail: String::new(),
             event_tx,
             _event_task: event_task,
@@ -414,6 +417,10 @@ impl LauncherApp {
                         GameStatus::Running => {}
                     }
                 }
+            }
+            UiEvent::MinecraftFolderPicked(path) => {
+                self.pending_minecraft_root = Some(path);
+                self.notice = None;
             }
         }
         cx.notify();
@@ -1075,6 +1082,20 @@ impl LauncherApp {
         cx.notify();
     }
 
+    fn pick_minecraft_folder(&mut self, cx: &mut Context<Self>) {
+        let current = input_value(&self.inputs.minecraft_root, cx);
+        let start = PathBuf::from(current.trim());
+        let start = start.is_dir().then_some(start);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Some(path) =
+                launcher_platform::pick_directory("选择 Minecraft 文件夹", start.as_deref()).await
+            {
+                let _ = tx.send(UiEvent::MinecraftFolderPicked(path));
+            }
+        });
+        cx.notify();
+    }
     fn refresh_selected_log(&mut self, cx: &mut Context<Self>) {
         let Some(instance_id) = self.selected_instance_id.as_deref() else {
             self.set_notice(NoticeKind::Info, "请先选择一个实例");
@@ -2339,18 +2360,33 @@ impl LauncherApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(labeled_input(
-                        "Minecraft 位置",
-                        &self.inputs.minecraft_root,
-                        520.,
-                    ))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .flex_wrap()
+                            .child(labeled_input(
+                                "Minecraft 位置",
+                                &self.inputs.minecraft_root,
+                                430.,
+                            ))
+                            .child(
+                                Button::new("settings-browse-root")
+                                    .secondary()
+                                    .label("选择文件夹…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_minecraft_folder(cx);
+                                    })),
+                            ),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted_fg)
                             .child("仅影响之后创建的实例；已有实例目录不会移动。"),
                     ),
-            )            .child(
+            )
+            .child(
                 labeled_input(
                     "Microsoft OAuth 客户端 ID（Azure 应用注册）",
                     &self.inputs.msa_client_id,
@@ -2553,6 +2589,14 @@ impl LauncherApp {
                         })),
                 )
                 .child(
+                    Button::new("onboarding-browse-root")
+                        .secondary()
+                        .label("选择文件夹…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_minecraft_folder(cx);
+                        })),
+                )
+                .child(
                     Button::new("onboarding-complete")
                         .primary()
                         .label("完成并进入启动器")
@@ -2575,7 +2619,13 @@ impl LauncherApp {
 }
 
 impl Render for LauncherApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.pending_minecraft_root.take() {
+            let value = path.to_string_lossy().into_owned();
+            self.inputs.minecraft_root.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+            });
+        }
         if self.onboarding_open {
             self.render_onboarding(cx)
         } else {

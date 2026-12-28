@@ -43,7 +43,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 
 ## 当前实现映射
 
-- `launcher-platform`：`AppPaths`、系统凭据库、`InstanceLock`、`ManagedProcess` / `ProcessControl`、Java 探测、`PlatformInfo`、原子写入。
+- `launcher-platform`：`AppPaths`、系统凭据库、`InstanceLock`、`ManagedProcess` / `ProcessControl`、Java 探测、`PlatformInfo`、原子写入与原生目录选择器。
 - `launcher-core`：`model`、`network`、`download`、`install`、`auth`、`launch`、`storage`、`services`、`extensions`。
 - `launcher-app`：GPUI + gpui-kit 单窗口界面与后台 Tokio 事件桥。
 - 扩展 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。

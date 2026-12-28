@@ -6,7 +6,7 @@ mod process;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -58,6 +58,18 @@ pub enum ProcessError {
     },
 }
 
+/// Open the native cross-platform folder picker. Returns `None` when the
+/// user cancels the dialog.
+pub async fn pick_directory(title: &str, start: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(start) = start.filter(|path| path.is_dir()) {
+        dialog = dialog.set_directory(start);
+    }
+    dialog
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
 /// Open an HTTPS URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), PlatformError> {
     open::that(url).map_err(|source| PlatformError::OpenUrl { source })
