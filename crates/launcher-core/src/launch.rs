@@ -4,8 +4,8 @@ use std::process::ExitStatus;
 
 use chrono::Utc;
 use launcher_platform::{
-    InstanceLock, ManagedProcess, OsKind, PlatformInfo, ProcessControl, ProcessOutput,
-    SpawnRequest, discover_java,
+    InstanceLock, JavaInstallation, ManagedProcess, OsKind, PlatformInfo, ProcessControl,
+    ProcessOutput, SpawnRequest, discover_java,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -148,13 +148,18 @@ impl LaunchService {
         }
 
         let installations = discover_java(None).await;
-        installations
-            .iter()
-            .find(|installation| installation.major_version == Some(required_major))
-            .map(|installation| installation.path.clone())
-            .ok_or(CoreError::JavaNotFound {
+        let installation = select_discovered_java(&installations, required_major).ok_or(
+            CoreError::JavaNotFound {
                 required: required_major,
-            })
+            },
+        )?;
+        if required_major == 17 && installation.major_version == Some(21) {
+            tracing::warn!(
+                java = %installation.path.display(),
+                "Java 17 was not found; falling back to Java 21"
+            );
+        }
+        Ok(installation.path.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -243,6 +248,26 @@ fn directory_has_entries(path: &Path) -> bool {
         && std::fs::read_dir(path)
             .map(|mut entries| entries.next().is_some())
             .unwrap_or(false)
+}
+
+fn select_discovered_java(
+    installations: &[JavaInstallation],
+    required_major: u32,
+) -> Option<&JavaInstallation> {
+    if required_major == 17 {
+        installations
+            .iter()
+            .find(|installation| installation.major_version == Some(17))
+            .or_else(|| {
+                installations
+                    .iter()
+                    .find(|installation| installation.major_version == Some(21))
+            })
+    } else {
+        installations
+            .iter()
+            .find(|installation| installation.major_version == Some(required_major))
+    }
 }
 
 fn resolved_client_jar(layout: &ContentLayout, metadata: &VersionMetadata) -> PathBuf {
@@ -1012,6 +1037,42 @@ mod tests {
         )
         .expect_err("placeholder must fail");
         assert!(matches!(error, CoreError::LaunchArgument(_)));
+    }
+
+    #[test]
+    fn java_17_versions_prefer_17_and_fall_back_to_21() {
+        let installation = |major: u32, name: &str| JavaInstallation {
+            path: PathBuf::from(name),
+            major_version: Some(major),
+            vendor: Some("test".into()),
+            source: launcher_platform::JavaSource::SystemDirectory,
+        };
+
+        let with_17 = vec![
+            installation(21, "java-21"),
+            installation(17, "java-17"),
+            installation(8, "java-8"),
+        ];
+        assert_eq!(
+            select_discovered_java(&with_17, 17).expect("java 17").path,
+            PathBuf::from("java-17")
+        );
+
+        let without_17 = vec![installation(21, "java-21"), installation(8, "java-8")];
+        assert_eq!(
+            select_discovered_java(&without_17, 17)
+                .expect("java 21 fallback")
+                .path,
+            PathBuf::from("java-21")
+        );
+
+        assert!(select_discovered_java(&[installation(21, "java-21")], 8).is_none());
+        assert_eq!(
+            select_discovered_java(&[installation(21, "java-21")], 21)
+                .expect("java 21")
+                .path,
+            PathBuf::from("java-21")
+        );
     }
 
     #[test]

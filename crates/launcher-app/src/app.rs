@@ -3350,7 +3350,7 @@ impl LauncherApp {
                         div()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child("留空时按版本要求使用 Mojang Runtime 或自动发现系统 Java；本机实例同样使用此设置。"),
+                            .child("留空时按版本要求使用 Mojang Runtime 或自动发现系统 Java；Java 17 缺失时回退 Java 21，本机实例同样使用此设置。"),
                     ),
             )
             .child(
