@@ -1314,6 +1314,17 @@ impl LauncherApp {
             .and_then(|id| self.running.get(id))
             .map(|view| view.status.clone());
         let selected_running = running == Some(GameStatus::Running);
+        let has_account = active_account.is_some();
+        let has_instance = selected.is_some();
+        let primary_label = if !has_account {
+            "添加账户"
+        } else if !has_instance {
+            "创建实例"
+        } else if selected_running {
+            "启动中…"
+        } else {
+            "启动游戏"
+        };
 
         let hero = Self::card(cx)
             .child(div().text_2xl().font_bold().child("准备启动"))
@@ -1324,7 +1335,13 @@ impl LauncherApp {
                         .map(|instance| {
                             format!("{} · Minecraft {}", instance.name, instance.version_id)
                         })
-                        .unwrap_or_else(|| "还没有选择实例，请先创建或安装一个版本".into()),
+                        .unwrap_or_else(|| {
+                            if active_account.is_none() {
+                                "先添加账户，再创建并安装一个 Minecraft 版本。".into()
+                            } else {
+                                "还没有选择实例，请创建或安装一个版本。".into()
+                            }
+                        }),
                 ),
             )
             .child(
@@ -1336,7 +1353,11 @@ impl LauncherApp {
                             "账户：{}",
                             active_account
                                 .as_ref()
-                                .map(|account| format!("{} ({:?})", account.username, account.kind))
+                                .map(|account| format!(
+                                    "{}（{}）",
+                                    account.username,
+                                    account_kind_label(account.kind)
+                                ))
                                 .unwrap_or_else(|| "未登录".into())
                         )))
                     .when_some(selected.as_ref(), |row, instance| {
@@ -1364,19 +1385,23 @@ impl LauncherApp {
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        Button::new("home-launch")
+                        Button::new("home-primary")
                             .primary()
-                            .label(if selected_running {
-                                "启动中…"
-                            } else {
-                                "启动游戏"
-                            })
-                            .disabled(
-                                selected.is_none() || active_account.is_none() || selected_running,
-                            )
+                            .label(primary_label)
+                            .disabled(has_account && has_instance && selected_running)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(id) = this.selected_instance_id.clone() {
+                                if this.accounts.active().is_none() {
+                                    this.page = Page::Accounts;
+                                    this.notice = None;
+                                    this.pending_account_removal = None;
+                                    cx.notify();
+                                } else if let Some(id) = this.selected_instance_id.clone() {
                                     this.launch_instance(&id, cx);
+                                } else {
+                                    this.page = Page::Instances;
+                                    this.notice = None;
+                                    this.pending_account_removal = None;
+                                    cx.notify();
                                 }
                             })),
                     )
@@ -1397,20 +1422,7 @@ impl LauncherApp {
                             .label("刷新日志")
                             .disabled(selected.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_selected_log(cx))),
-                    )
-                    .when(selected.is_none(), |row| {
-                        row.child(
-                            Button::new("home-go-instances")
-                                .secondary()
-                                .label("创建实例")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.page = Page::Instances;
-                                    this.notice = None;
-                                    this.pending_account_removal = None;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    ),
             );
 
         let mut content = v_flex().w_full().gap_4().child(hero);
