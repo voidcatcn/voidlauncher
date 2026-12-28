@@ -16,8 +16,8 @@ pub use credentials::{
 };
 pub use java::{ArchKind, OsKind};
 pub use java::{
-    JavaInstallation, JavaSource, PlatformInfo, discover_java, inspect_java,
-    parse_java_version_output,
+    JavaInstallation, JavaScanProgress, JavaScanResult, JavaSource, PlatformInfo, discover_java,
+    fixed_disk_roots, inspect_java, parse_java_version_output, scan_java_candidates,
 };
 pub use lock::{InstanceLock, InstanceLockError};
 pub use paths::{AppPaths, StorageError, normalize_local_path_input, write_atomic};

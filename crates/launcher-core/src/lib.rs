@@ -4,6 +4,7 @@ pub mod download;
 pub mod error;
 pub mod extensions;
 pub mod install;
+pub mod java_runtime;
 pub mod launch;
 pub mod model;
 pub mod network;
@@ -20,6 +21,7 @@ pub use download::{
 pub use error::{CoreError, Result};
 pub use extensions::{ArtifactSource, AuthProvider, JavaProvider, LaunchHook, VersionResolver};
 pub use install::{ContentLayout, InstallRequest, InstalledVersion, Installer};
+pub use java_runtime::{DownloadedJava, JavaDownloadEvent, JavaDownloadSource, JavaDownloader};
 pub use launch::{
     GameStatus, LaunchOptions, LaunchPlan, LaunchService, RunningGame, read_log_tail,
     split_arguments,

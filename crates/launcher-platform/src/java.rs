@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +131,8 @@ pub enum JavaSource {
     JavaHome,
     Path,
     SystemDirectory,
+    DiskScan,
+    Downloaded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +193,173 @@ pub async fn discover_java(explicit: Option<&Path>) -> Vec<JavaInstallation> {
             .then_with(|| a.path.cmp(&b.path))
     });
     installations
+}
+
+#[derive(Debug, Clone)]
+pub struct JavaScanProgress {
+    pub root: PathBuf,
+    pub current: PathBuf,
+    pub scanned_directories: u64,
+    pub candidate_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JavaScanResult {
+    pub candidates: Vec<PathBuf>,
+    pub scanned_directories: u64,
+    pub cancelled: bool,
+}
+
+/// Enumerate local fixed-disk roots without including removable media.
+pub fn fixed_disk_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        if let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() {
+            for disk in &disks {
+                if disk.is_removable() || disk.total_space() == 0 {
+                    continue;
+                }
+                let mount_point = disk.mount_point().to_path_buf();
+                if mount_point.is_dir() {
+                    roots.push(mount_point);
+                }
+            }
+        }
+        if roots.is_empty() {
+            for letter in b'C'..=b'Z' {
+                let root = PathBuf::from(format!("{}:\\", letter as char));
+                if root.is_dir() {
+                    roots.push(root);
+                }
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    #[cfg(not(windows))]
+    {
+        vec![PathBuf::from("/")]
+    }
+}
+
+/// Walk all configured roots and collect plausible Java executables.
+///
+/// The walker does not follow symlinks or Windows reparse points, skips
+/// virtual filesystems and noisy dependency directories, and reports
+/// cancellation through the returned flag.
+pub fn scan_java_candidates(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(JavaScanProgress),
+) -> JavaScanResult {
+    let executable_name = java_executable_name();
+    let executable_name = executable_name.to_string_lossy();
+    let mut result = JavaScanResult::default();
+    let mut candidates = Vec::new();
+    let mut stack = Vec::<(PathBuf, u16)>::new();
+
+    for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            break;
+        }
+        stack.push((root.clone(), 0));
+    }
+
+    while let Some((directory, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        result.scanned_directories += 1;
+        if result.scanned_directories == 1 || result.scanned_directories % 256 == 0 {
+            progress(JavaScanProgress {
+                root: roots.first().cloned().unwrap_or_default(),
+                current: directory.clone(),
+                scanned_directories: result.scanned_directories,
+                candidate_count: candidates.len(),
+            });
+        }
+
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                result.cancelled = true;
+                break;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_file() {
+                let parent_is_bin = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|parent| parent.to_str())
+                    .is_some_and(|parent| parent.eq_ignore_ascii_case("bin"));
+                if parent_is_bin && name.eq_ignore_ascii_case(&executable_name) {
+                    candidates.push(dedup_path(&path));
+                }
+                continue;
+            }
+            if !file_type.is_dir()
+                || depth >= 32
+                || should_skip_scan_directory(&path, &name)
+                || is_reparse_point(&entry)
+            {
+                continue;
+            }
+            stack.push((path, depth + 1));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    candidates.retain(|path| seen.insert(path.clone()));
+    candidates.sort();
+    result.candidates = candidates;
+    result
+}
+
+fn should_skip_scan_directory(_path: &Path, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let noisy = matches!(
+        lower.as_str(),
+        "node_modules" | ".git" | "$recycle.bin" | "system volume information" | "winsxs"
+    );
+    #[cfg(not(windows))]
+    {
+        noisy || matches!(_path.to_str(), Some("/proc" | "/sys" | "/dev" | "/run"))
+    }
+    #[cfg(windows)]
+    {
+        noisy
+    }
+}
+
+fn is_reparse_point(entry: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        entry
+            .metadata()
+            .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        entry
+            .file_type()
+            .map(|file_type| file_type.is_symlink())
+            .unwrap_or(true)
+    }
 }
 
 fn dedup_path(path: &Path) -> PathBuf {
@@ -373,5 +543,38 @@ mod tests {
             info.java_runtime_platform().as_deref(),
             Some("mac-os-arm64")
         );
+    }
+
+    #[test]
+    fn scans_bin_java_and_skips_dependency_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let executable = if cfg!(windows) { "java.exe" } else { "java" };
+        let valid = temp.path().join("jdk-21/bin").join(executable);
+        std::fs::create_dir_all(valid.parent().expect("parent")).expect("jdk bin");
+        std::fs::write(&valid, b"stub").expect("java stub");
+        let skipped = temp.path().join("node_modules/pkg/bin").join(executable);
+        std::fs::create_dir_all(skipped.parent().expect("parent")).expect("node bin");
+        std::fs::write(&skipped, b"stub").expect("skipped java stub");
+        let not_bin = temp.path().join("docs").join(executable);
+        std::fs::create_dir_all(not_bin.parent().expect("parent")).expect("docs");
+        std::fs::write(&not_bin, b"stub").expect("not-bin java stub");
+
+        let result = scan_java_candidates(
+            &[temp.path().to_path_buf()],
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        assert!(!result.cancelled);
+        assert_eq!(result.candidates, vec![dedup_path(&valid)]);
+        assert!(result.scanned_directories > 0);
+    }
+
+    #[test]
+    fn scan_java_candidates_honors_cancellation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let result =
+            scan_java_candidates(&[temp.path().to_path_buf()], &AtomicBool::new(true), |_| {});
+        assert!(result.cancelled);
+        assert!(result.candidates.is_empty());
     }
 }

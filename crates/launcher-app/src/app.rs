@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -18,15 +19,17 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use launcher_core::{
-    AccountKind, AccountRecord, AccountsFile, AuthSession, ContentLayout, DownloadControl,
-    DownloadEvent, DownloadProgress, GameDirectoryMode, GameStatus, InstallRequest,
-    InstalledVersion, InstanceRecord, InstanceSource, InstancesFile, LaunchOptions, LaunchService,
+    AccountKind, AccountRecord, AccountsFile, AuthSession, ContentLayout, CoreError,
+    DownloadControl, DownloadEvent, DownloadProgress, DownloadedJava, GameDirectoryMode,
+    GameStatus, InstallRequest, InstalledVersion, InstanceRecord, InstanceSource, InstancesFile,
+    JavaDownloadEvent, JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService,
     LauncherServices, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
     discover_local_versions, save_accounts, save_instances, save_settings, split_arguments,
 };
 use launcher_platform::{
-    AppPaths, CredentialStore, InstanceLock, JavaInstallation, OsKind, PlatformInfo, discover_java,
-    normalize_local_path_input,
+    AppPaths, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress, JavaSource,
+    OsKind, PlatformInfo, discover_java, fixed_disk_roots, inspect_java,
+    normalize_local_path_input, scan_java_candidates,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
@@ -95,6 +98,18 @@ struct FormInputs {
 }
 
 #[derive(Default)]
+struct JavaDownloadUi {
+    active: bool,
+    major: Option<u32>,
+    source: Option<JavaDownloadSource>,
+    stage: String,
+    downloaded: u64,
+    total: Option<u64>,
+    recent: Vec<String>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
 struct DownloadUi {
     active: bool,
     paused: bool,
@@ -139,6 +154,18 @@ enum UiEvent {
     MinecraftFolderPicked(PathBuf),
     JavaFilePicked(PathBuf),
     JavaDiscovered(Vec<JavaInstallation>),
+    JavaDiskScanProgress(JavaScanProgress),
+    JavaDiskScanFinished {
+        installations: Vec<JavaInstallation>,
+        scanned_directories: u64,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    JavaDownload(JavaDownloadEvent),
+    JavaDownloadFinished {
+        major: u32,
+        result: std::result::Result<DownloadedJava, TaskError>,
+    },
 }
 
 pub struct LauncherApp {
@@ -170,6 +197,13 @@ pub struct LauncherApp {
     java_installations: Vec<JavaInstallation>,
     java_scan_running: bool,
     java_scan_completed: bool,
+    java_disk_scan_running: bool,
+    java_disk_scan_inspecting: bool,
+    java_disk_scan_current: Option<PathBuf>,
+    java_disk_scan_directories: u64,
+    java_disk_scan_candidates: usize,
+    java_disk_scan_cancel: Option<Arc<AtomicBool>>,
+    java_download: JavaDownloadUi,
     log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
@@ -345,6 +379,13 @@ impl LauncherApp {
             java_installations: Vec::new(),
             java_scan_running: true,
             java_scan_completed: false,
+            java_disk_scan_running: false,
+            java_disk_scan_inspecting: false,
+            java_disk_scan_current: None,
+            java_disk_scan_directories: 0,
+            java_disk_scan_candidates: 0,
+            java_disk_scan_cancel: None,
+            java_download: JavaDownloadUi::default(),
             log_tail: String::new(),
             event_tx,
             _event_task: event_task,
@@ -497,9 +538,86 @@ impl LauncherApp {
                 self.notice = None;
             }
             UiEvent::JavaDiscovered(installations) => {
-                self.java_installations = installations;
+                self.merge_java_installations(installations);
                 self.java_scan_running = false;
                 self.java_scan_completed = true;
+            }
+            UiEvent::JavaDiskScanProgress(progress) => {
+                self.java_disk_scan_inspecting = progress.root.as_os_str().is_empty();
+                self.java_disk_scan_current = Some(progress.current);
+                self.java_disk_scan_directories = progress.scanned_directories;
+                self.java_disk_scan_candidates = progress.candidate_count;
+            }
+            UiEvent::JavaDiskScanFinished {
+                installations,
+                scanned_directories,
+                cancelled,
+                error,
+            } => {
+                let found = installations.len();
+                self.merge_java_installations(installations);
+                self.java_disk_scan_running = false;
+                self.java_disk_scan_inspecting = false;
+                self.java_disk_scan_current = None;
+                self.java_disk_scan_cancel = None;
+                if let Some(error) = error {
+                    self.set_notice(NoticeKind::Error, format!("全盘 Java 扫描失败：{error}"));
+                } else if cancelled {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("全盘扫描已取消，已检查 {scanned_directories} 个目录"),
+                    );
+                } else {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!(
+                            "全盘扫描完成：检查 {scanned_directories} 个目录，识别 {found} 个 Java"
+                        ),
+                    );
+                }
+            }
+            UiEvent::JavaDownload(event) => {
+                self.apply_java_download_event(event);
+            }
+            UiEvent::JavaDownloadFinished { major, result } => {
+                self.java_download.active = false;
+                self.java_download.cancel = None;
+                match result {
+                    Ok(downloaded) => {
+                        let source = downloaded.source.label();
+                        let path = downloaded.installation.path.clone();
+                        self.merge_java_installations(vec![downloaded.installation]);
+                        self.settings.default_java_path = Some(path.clone());
+                        self.pending_java_path = Some(path);
+                        self.java_download.stage = format!("Java {major} 下载完成（{source}）");
+                        self.java_download
+                            .recent
+                            .push(format!("下载完成：Java {major}（{source}）"));
+                        if let Err(error) =
+                            save_settings(self.paths.settings_file(), &self.settings)
+                        {
+                            self.set_notice(
+                                NoticeKind::Error,
+                                format!("Java 已下载，但默认 Java 保存失败：{error}"),
+                            );
+                        } else {
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!("Java {major} 下载完成（{source}），已设为默认 Java"),
+                            );
+                        }
+                    }
+                    Err(TaskError::Cancelled) => {
+                        self.java_download.stage = "下载已取消".into();
+                        self.java_download.recent.push("下载已取消".into());
+                        self.set_notice(NoticeKind::Info, "Java 下载已取消");
+                    }
+                    Err(TaskError::Message(error)) => {
+                        self.java_download.stage = "下载失败".into();
+                        self.java_download.recent.push(format!("下载失败：{error}"));
+                        self.set_notice(NoticeKind::Error, format!("Java 下载失败：{error}"));
+                    }
+                }
             }
         }
         cx.notify();
@@ -1288,6 +1406,217 @@ impl LauncherApp {
         });
         cx.notify();
     }
+    fn merge_java_installations(&mut self, installations: Vec<JavaInstallation>) {
+        for mut installation in installations {
+            let normalized = normalize_local_path_input(&installation.path.to_string_lossy());
+            installation.path = PathBuf::from(normalized);
+            let key = java_path_key(&installation.path);
+            if let Some(existing) = self
+                .java_installations
+                .iter_mut()
+                .find(|candidate| java_path_key(&candidate.path) == key)
+            {
+                *existing = installation;
+            } else {
+                self.java_installations.push(installation);
+            }
+        }
+        self.java_installations.sort_by(|left, right| {
+            right
+                .major_version
+                .cmp(&left.major_version)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+    }
+
+    fn toggle_full_disk_java_scan(&mut self, cx: &mut Context<Self>) {
+        if self.java_disk_scan_running {
+            if let Some(cancel) = &self.java_disk_scan_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.set_notice(NoticeKind::Info, "正在停止全盘 Java 扫描…");
+            cx.notify();
+            return;
+        }
+        let roots = fixed_disk_roots();
+        if roots.is_empty() {
+            self.set_notice(NoticeKind::Error, "没有找到可扫描的本地固定磁盘");
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.java_disk_scan_running = true;
+        self.java_disk_scan_inspecting = false;
+        self.java_disk_scan_current = None;
+        self.java_disk_scan_directories = 0;
+        self.java_disk_scan_candidates = 0;
+        self.java_disk_scan_cancel = Some(cancel.clone());
+        self.set_notice(NoticeKind::Info, "开始全盘扫描 Java…");
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let scan_cancel = cancel.clone();
+            let progress_tx = tx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan_java_candidates(&roots, &scan_cancel, move |progress| {
+                    let _ = progress_tx.send(UiEvent::JavaDiskScanProgress(progress));
+                })
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = tx.send(UiEvent::JavaDiskScanFinished {
+                        installations: Vec::new(),
+                        scanned_directories: 0,
+                        cancelled: false,
+                        error: Some(error.to_string()),
+                    });
+                    return;
+                }
+            };
+            let scanned_directories = result.scanned_directories;
+            let candidate_count = result.candidates.len();
+            if result.cancelled {
+                let _ = tx.send(UiEvent::JavaDiskScanFinished {
+                    installations: Vec::new(),
+                    scanned_directories,
+                    cancelled: true,
+                    error: None,
+                });
+                return;
+            }
+
+            let mut installations = Vec::new();
+            let mut cancelled = false;
+            for candidate in result.candidates {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let _ = tx.send(UiEvent::JavaDiskScanProgress(JavaScanProgress {
+                    root: PathBuf::new(),
+                    current: candidate.clone(),
+                    scanned_directories,
+                    candidate_count,
+                }));
+                if let Some(installation) = inspect_java(candidate, JavaSource::DiskScan).await {
+                    installations.push(installation);
+                }
+            }
+            let _ = tx.send(UiEvent::JavaDiskScanFinished {
+                installations,
+                scanned_directories,
+                cancelled,
+                error: None,
+            });
+        });
+        cx.notify();
+    }
+
+    fn start_java_download(&mut self, major: u32, cx: &mut Context<Self>) {
+        if self.java_download.active {
+            self.set_notice(NoticeKind::Error, "已有 Java 下载任务正在进行");
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.java_download = JavaDownloadUi {
+            active: true,
+            major: Some(major),
+            source: None,
+            stage: "正在解析 Java 下载源…".into(),
+            downloaded: 0,
+            total: None,
+            recent: Vec::new(),
+            cancel: Some(cancel.clone()),
+        };
+        let downloader = JavaDownloader::new(self.services.network().clone());
+        let destination_root = self.paths.data_dir().join("java");
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let (download_tx, mut download_rx) = mpsc::unbounded_channel::<JavaDownloadEvent>();
+            let forward_tx = tx.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = download_rx.recv().await {
+                    let _ = forward_tx.send(UiEvent::JavaDownload(event));
+                }
+            });
+            let result = downloader
+                .download(major, &destination_root, cancel, download_tx)
+                .await
+                .map_err(|error| match error {
+                    CoreError::Cancelled => TaskError::Cancelled,
+                    other => TaskError::Message(other.to_string()),
+                });
+            forward.abort();
+            let _ = tx.send(UiEvent::JavaDownloadFinished { major, result });
+        });
+        cx.notify();
+    }
+
+    fn cancel_java_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.java_download.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.java_download.stage = "正在取消下载…".into();
+            self.set_notice(NoticeKind::Info, "正在取消 Java 下载…");
+        }
+        cx.notify();
+    }
+
+    fn apply_java_download_event(&mut self, event: JavaDownloadEvent) {
+        match event {
+            JavaDownloadEvent::Attempting { major, source } => {
+                self.java_download.major = Some(major);
+                self.java_download.source = Some(source);
+                self.java_download.stage = format!("正在连接 {}…", source.label());
+                self.java_download
+                    .recent
+                    .push(format!("尝试 {} 下载 Java {major}", source.label()));
+            }
+            JavaDownloadEvent::Fallback {
+                major,
+                from,
+                to,
+                reason,
+            } => {
+                self.java_download.major = Some(major);
+                self.java_download.source = Some(to);
+                self.java_download.stage =
+                    format!("{} 不可用，回退到 {}", from.label(), to.label());
+                let line = format!(
+                    "{} 不可用，回退到 {}：{}",
+                    from.label(),
+                    to.label(),
+                    truncate_chars(&reason, 180)
+                );
+                self.java_download.recent.push(line.clone());
+                self.set_notice(NoticeKind::Warning, format!("Java 下载源回退：{line}"));
+            }
+            JavaDownloadEvent::Progress {
+                major,
+                source,
+                downloaded,
+                total,
+            } => {
+                self.java_download.major = Some(major);
+                self.java_download.source = Some(source);
+                self.java_download.downloaded = downloaded;
+                self.java_download.total = total;
+                self.java_download.stage = format!("正在下载 Java {major}（{}）", source.label());
+            }
+            JavaDownloadEvent::Verifying { major, .. } => {
+                self.java_download.stage = format!("正在校验 Java {major} 下载文件…");
+            }
+            JavaDownloadEvent::Extracting { major, .. } => {
+                self.java_download.stage = format!("正在解压并准备 Java {major}…");
+            }
+        }
+        if self.java_download.recent.len() > 8 {
+            let remove = self.java_download.recent.len() - 8;
+            self.java_download.recent.drain(0..remove);
+        }
+    }
+
     fn pick_java_file(&mut self, cx: &mut Context<Self>) {
         let current = input_value(&self.inputs.java_path, cx);
         let start = java_picker_start(&current, self.platform.java_executable_name());
@@ -2579,6 +2908,7 @@ impl LauncherApp {
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
         let success = cx.theme().success;
         let danger = cx.theme().danger;
         let border = cx.theme().border;
@@ -2616,7 +2946,7 @@ impl LauncherApp {
                     .font_bold()
                     .child(format!("检测到 {} 个本机 Java", java_installations.len())),
             );
-            for (index, installation) in java_installations.iter().take(8).cloned().enumerate() {
+            for (index, installation) in java_installations.iter().take(12).cloned().enumerate() {
                 let path_text = installation.path.to_string_lossy().into_owned();
                 let fill_path = path_text.clone();
                 let version = installation
@@ -2690,6 +3020,161 @@ impl LauncherApp {
             );
         }
         let detected_java = detected_java.into_any_element();
+        let java_disk_scan_running = self.java_disk_scan_running;
+        let java_disk_scan_inspecting = self.java_disk_scan_inspecting;
+        let java_disk_scan_current = self.java_disk_scan_current.clone();
+        let java_disk_scan_directories = self.java_disk_scan_directories;
+        let java_disk_scan_candidates = self.java_disk_scan_candidates;
+        let full_disk_progress = java_disk_scan_running.then(|| {
+            let current = java_disk_scan_current
+                .as_ref()
+                .map(|path| shorten_path(path))
+                .unwrap_or_default();
+            let text = if java_disk_scan_inspecting {
+                format!(
+                    "正在验证候选 Java：{current} · 已检查 {java_disk_scan_directories} 个目录 · 候选 {java_disk_scan_candidates} 个"
+                )
+            } else {
+                format!(
+                    "正在全盘扫描：已检查 {java_disk_scan_directories} 个目录 · 候选 {java_disk_scan_candidates} 个 · {current}"
+                )
+            };
+            div()
+                .text_xs()
+                .text_color(primary)
+                .child(text)
+                .into_any_element()
+        });
+        let java_disk_button = if java_disk_scan_running {
+            Button::new("settings-scan-java-disks")
+                .danger()
+                .label("停止全盘扫描")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_full_disk_java_scan(cx);
+                }))
+        } else {
+            Button::new("settings-scan-java-disks")
+                .secondary()
+                .label("全盘扫描 Java")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_full_disk_java_scan(cx);
+                }))
+        };
+
+        let java_download_active = self.java_download.active;
+        let mut java_download_buttons = h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(div().text_sm().font_bold().child("下载 Java："));
+        for major in [8u32, 17, 21, 25] {
+            java_download_buttons = java_download_buttons.child(
+                Button::new(format!("settings-download-java-{major}"))
+                    .secondary()
+                    .label(format!("Java {major}"))
+                    .disabled(java_download_active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_java_download(major, cx);
+                    })),
+            );
+        }
+        let java_download_panel = (self.java_download.active
+            || !self.java_download.recent.is_empty())
+        .then(|| {
+            let active = self.java_download.active;
+            let major = self.java_download.major.unwrap_or_default();
+            let title = if active {
+                format!("正在下载 Java {major}")
+            } else {
+                "Java 下载记录".into()
+            };
+            let source = self
+                .java_download
+                .source
+                .map(|source| format!(" · {}", source.label()))
+                .unwrap_or_default();
+            let mut subtitle = format!("{}{source}", self.java_download.stage);
+            if active && self.java_download.downloaded > 0 {
+                subtitle.push_str(&format!(
+                    " · {}",
+                    format_bytes(self.java_download.downloaded)
+                ));
+                if let Some(total) = self.java_download.total.filter(|total| *total > 0) {
+                    subtitle.push_str(&format!(" / {}", format_bytes(total)));
+                }
+            }
+            let fraction = self
+                .java_download
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| (self.java_download.downloaded as f32 / total as f32).clamp(0.0, 1.0));
+            let mut panel = v_flex()
+                .w_full()
+                .gap_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(muted)
+                .px_3()
+                .py_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .child(div().font_bold().child(title))
+                                .child(div().text_xs().text_color(muted_fg).child(subtitle)),
+                        )
+                        .when(active, |row| {
+                            row.child(
+                                Button::new("settings-cancel-java-download")
+                                    .danger()
+                                    .label("取消下载")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_java_download(cx);
+                                    })),
+                            )
+                        }),
+                );
+            if active {
+                if let Some(fraction) = fraction {
+                    panel = panel.child(
+                        div()
+                            .w_full()
+                            .h(px(10.))
+                            .rounded_full()
+                            .bg(border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(relative(fraction))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(primary),
+                            ),
+                    );
+                }
+            }
+            if !self.java_download.recent.is_empty() {
+                panel = panel.child(
+                    v_flex().gap_1().children(
+                        self.java_download
+                            .recent
+                            .iter()
+                            .rev()
+                            .take(4)
+                            .rev()
+                            .map(|line| div().text_xs().text_color(muted_fg).child(line.clone())),
+                    ),
+                );
+            }
+            panel.into_any_element()
+        });
 
         let theme_buttons = h_flex()
             .gap_2()
@@ -2815,6 +3300,7 @@ impl LauncherApp {
                                         this.detect_java(cx);
                                     })),
                             )
+                            .child(java_disk_button)
                             .when(has_java_input, |row| {
                                 row.child(
                                     Button::new("settings-clear-java")
@@ -2831,6 +3317,7 @@ impl LauncherApp {
                             }),
                     )
                     .child(java_hint)
+                    .when_some(full_disk_progress, |column, progress| column.child(progress))
                     .child(
                         h_flex()
                             .gap_2()
@@ -2850,6 +3337,14 @@ impl LauncherApp {
                                     .child("会同时保存其他设置"),
                             ),
                     )
+                    .child(java_download_buttons)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试；不可用时会显式提示回退。"),
+                    )
+                    .when_some(java_download_panel, |column, panel| column.child(panel))
                     .child(detected_java)
                     .child(
                         div()
@@ -3264,6 +3759,15 @@ fn merge_discovered_instances(
     }
 
     (total, added)
+}
+
+fn java_path_key(path: &Path) -> String {
+    let normalized = normalize_local_path_input(&path.to_string_lossy());
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
 }
 
 fn resolve_java_path(
