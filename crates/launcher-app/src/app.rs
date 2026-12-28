@@ -103,6 +103,7 @@ struct RunningView {
 
 enum UiEvent {
     VersionsLoaded(std::result::Result<VersionManifest, String>),
+    VersionsWarmed(VersionManifest),
     Download(DownloadEvent),
     InstallFinished {
         instance_id: String,
@@ -145,6 +146,7 @@ pub struct LauncherApp {
     running: HashMap<String, RunningView>,
     download: DownloadUi,
     notice: Option<Notice>,
+    pending_account_removal: Option<String>,
     log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
@@ -221,6 +223,13 @@ impl LauncherApp {
             .map(|instance| instance.id.clone());
         let theme = settings.theme;
         apply_theme(theme, Some(window), cx);
+        let warmup_services = services.clone();
+        let warmup_tx = event_tx.clone();
+        runtime.spawn(async move {
+            if let Ok(manifest) = warmup_services.fetch_manifest(false).await {
+                let _ = warmup_tx.send(UiEvent::VersionsWarmed(manifest));
+            }
+        });
 
         Self {
             runtime,
@@ -243,6 +252,7 @@ impl LauncherApp {
             running: HashMap::new(),
             download: DownloadUi::default(),
             notice: None,
+            pending_account_removal: None,
             log_tail: String::new(),
             event_tx,
             _event_task: event_task,
@@ -275,6 +285,12 @@ impl LauncherApp {
                     Err(error) => {
                         self.set_notice(NoticeKind::Error, format!("版本列表加载失败：{error}"))
                     }
+                }
+            }
+            UiEvent::VersionsWarmed(manifest) => {
+                if !self.versions_loaded {
+                    self.versions = manifest.versions;
+                    self.versions_loaded = true;
                 }
             }
             UiEvent::Download(event) => self.apply_download_event(event),
@@ -811,6 +827,7 @@ impl LauncherApp {
     }
 
     fn activate_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        self.pending_account_removal = None;
         if self.accounts.set_active(account_id) {
             if let Err(error) = save_accounts(self.paths.accounts_file(), &self.accounts) {
                 self.set_notice(NoticeKind::Error, format!("账户切换保存失败：{error}"));
@@ -821,6 +838,55 @@ impl LauncherApp {
         cx.notify();
     }
 
+    fn remove_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        if self.pending_account_removal.as_deref() != Some(account_id) {
+            self.pending_account_removal = Some(account_id.to_owned());
+            self.set_notice(
+                NoticeKind::Info,
+                "再次点击“确认移除”将删除该账户以及本机保存的令牌",
+            );
+            cx.notify();
+            return;
+        }
+
+        let Some(account) = self
+            .accounts
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .cloned()
+        else {
+            self.pending_account_removal = None;
+            self.set_notice(NoticeKind::Error, "找不到要移除的账户");
+            cx.notify();
+            return;
+        };
+
+        let mut updated = self.accounts.clone();
+        if !updated.remove(account_id) {
+            self.pending_account_removal = None;
+            self.set_notice(NoticeKind::Error, "账户已经不存在");
+            cx.notify();
+            return;
+        }
+
+        match save_accounts(self.paths.accounts_file(), &updated) {
+            Ok(()) => {
+                self.services.auth().forget_secret(account_id, account.kind);
+                self.sessions.remove(account_id);
+                self.accounts = updated;
+                self.pending_account_removal = None;
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已移除账户 {}", account.username),
+                );
+            }
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, format!("账户移除保存失败：{error}"));
+            }
+        }
+        cx.notify();
+    }
     fn select_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
         if self.instances.get(instance_id).is_some() {
             self.selected_instance_id = Some(instance_id.to_owned());
@@ -982,6 +1048,7 @@ impl LauncherApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.page = page;
                     this.notice = None;
+                    this.pending_account_removal = None;
                     cx.notify();
                 }))
         };
@@ -1092,6 +1159,7 @@ impl LauncherApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.page = Page::Settings;
                                     this.notice = None;
+                                    this.pending_account_removal = None;
                                     cx.notify();
                                 })),
                         )
@@ -1338,6 +1406,7 @@ impl LauncherApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.page = Page::Instances;
                                     this.notice = None;
+                                    this.pending_account_removal = None;
                                     cx.notify();
                                 })),
                         )
@@ -1861,13 +1930,29 @@ impl LauncherApp {
             );
         } else {
             let active_id = self.accounts.active_account_id.clone();
+            let pending_removal = self.pending_account_removal.clone();
             let rows = self.accounts.accounts.clone().into_iter().map(|account| {
-                let id = account.id.clone();
+                let activate_id = account.id.clone();
+                let activate_button_id = account.id.clone();
+                let remove_id = account.id.clone();
+                let remove_button_id = account.id.clone();
                 let is_active = active_id.as_deref() == Some(account.id.as_str());
+                let confirming_removal = pending_removal.as_deref() == Some(account.id.as_str());
                 let kind_color = match account.kind {
                     AccountKind::Microsoft => primary,
                     AccountKind::Offline => muted_fg,
                     AccountKind::Yggdrasil => success,
+                };
+                let remove_button = Button::new(format!("account-remove-{remove_button_id}"))
+                    .label(if confirming_removal {
+                        "确认移除"
+                    } else {
+                        "移除"
+                    });
+                let remove_button = if confirming_removal {
+                    remove_button.danger()
+                } else {
+                    remove_button.ghost()
                 };
                 h_flex()
                     .w_full()
@@ -1904,13 +1989,21 @@ impl LauncherApp {
                             ))),
                     )
                     .child(
-                        Button::new(format!("account-activate-{id}"))
-                            .secondary()
-                            .label(if is_active { "当前" } else { "设为当前" })
-                            .disabled(is_active)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate_account(&id, cx);
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new(format!("account-activate-{activate_button_id}"))
+                                    .secondary()
+                                    .label(if is_active { "当前" } else { "设为当前" })
+                                    .disabled(is_active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.activate_account(&activate_id, cx);
+                                    })),
+                            )
+                            .child(remove_button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_account(&remove_id, cx);
+                            }))),
                     )
             });
             page = page.child(v_flex().w_full().gap_2().children(rows));
@@ -2005,6 +2098,7 @@ impl LauncherApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.page = Page::Settings;
                                 this.notice = None;
+                    this.pending_account_removal = None;
                                 cx.notify();
                             })),
                     ),
