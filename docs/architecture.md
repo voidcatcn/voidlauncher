@@ -28,7 +28,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 下载：文件级并行；文件 `>= 16 MiB` 时尝试 `8 MiB` 分片，单文件最多 `4` 并发，全局默认 `8` 连接；服务端不支持 Range 时降级单流。
 - 下载源：元数据只信官方；镜像只重写具有可信哈希的文件；回退官方源必须显式告警，禁止静默切换。
 - 续传：`.part` + sidecar，可跨重启续传，支持暂停、继续、取消与重试。
-- Java：优先 Mojang 托管 Runtime，同时发现系统 Java 并允许用户覆盖。
+- Java：优先 Mojang 托管 Runtime，同时发现系统 Java；设置页允许用户选择或输入 Java 可执行文件/主目录，并作为本机实例的全局 Java 默认值。
 - 生命周期：启动器单实例；不同游戏目录可并行启动，同一共享目录只允许一个运行进程。
 - 配置：JSON + schema 版本 + 原子写入 + 迁移；简体中文并保留 i18n key。
 - 首次启动：单页 OOBE 设置 Minecraft 根目录；`minecraft_root` 与 `onboarding_completed` 持久化到设置；更改只影响之后创建的实例。

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::paths::normalize_local_path_input;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OsKind {
@@ -191,7 +193,8 @@ pub async fn discover_java(explicit: Option<&Path>) -> Vec<JavaInstallation> {
 }
 
 fn dedup_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(normalize_local_path_input(&normalized.to_string_lossy()))
 }
 
 pub async fn inspect_java(path: PathBuf, source: JavaSource) -> Option<JavaInstallation> {

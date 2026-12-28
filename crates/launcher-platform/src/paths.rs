@@ -134,6 +134,17 @@ pub fn normalize_local_path_input(raw: &str) -> String {
             })
             .collect::<String>()
             .replace('/', "\\");
+        if windows_path.starts_with(r"\\?\UNC\") {
+            windows_path = format!(r"\\{}", &windows_path[8..]);
+        } else if windows_path.starts_with(r"\\?\")
+            && windows_path
+                .as_bytes()
+                .get(4)
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+            && windows_path.as_bytes().get(5) == Some(&b':')
+        {
+            windows_path = windows_path[4..].to_owned();
+        }
         if windows_path.as_bytes().first() == Some(&b'\\')
             && windows_path.as_bytes().get(2) == Some(&b':')
             && windows_path
@@ -234,5 +245,18 @@ mod tests {
     fn keeps_normalized_native_path_unchanged() {
         let raw = "  'D:\\Ali\\.minecraft'  ";
         assert_eq!(normalize_local_path_input(raw), r"D:\Ali\.minecraft");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        assert_eq!(
+            normalize_local_path_input(r"\\?\C:\Program Files\Java\jdk-25\bin\java.exe"),
+            r"C:\Program Files\Java\jdk-25\bin\java.exe"
+        );
+        assert_eq!(
+            normalize_local_path_input(r"\\?\UNC\server\share\java.exe"),
+            r"\\server\share\java.exe"
+        );
     }
 }

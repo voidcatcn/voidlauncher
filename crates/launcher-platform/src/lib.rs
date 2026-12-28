@@ -70,6 +70,22 @@ pub async fn pick_directory(title: &str, start: Option<&Path>) -> Option<PathBuf
         .await
         .map(|handle| handle.path().to_path_buf())
 }
+/// Open the native cross-platform file picker. Returns `None` when the user
+/// cancels the dialog.
+pub async fn pick_file(title: &str, start: Option<&Path>, extensions: &[&str]) -> Option<PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(start) = start.filter(|path| path.is_dir()) {
+        dialog = dialog.set_directory(start);
+    }
+    if !extensions.is_empty() {
+        dialog = dialog.add_filter("可执行文件", extensions);
+    }
+    dialog
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
 /// Open an HTTPS URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), PlatformError> {
     open::that(url).map_err(|source| PlatformError::OpenUrl { source })

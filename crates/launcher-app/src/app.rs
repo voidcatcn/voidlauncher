@@ -25,7 +25,8 @@ use launcher_core::{
     discover_local_versions, save_accounts, save_instances, save_settings, split_arguments,
 };
 use launcher_platform::{
-    AppPaths, CredentialStore, InstanceLock, PlatformInfo, normalize_local_path_input,
+    AppPaths, CredentialStore, InstanceLock, JavaInstallation, OsKind, PlatformInfo, discover_java,
+    normalize_local_path_input,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
@@ -82,6 +83,7 @@ struct FormInputs {
     version_id: Entity<InputState>,
     version_search: Entity<InputState>,
     minecraft_root: Entity<InputState>,
+    java_path: Entity<InputState>,
     memory: Entity<InputState>,
     jvm_args: Entity<InputState>,
     offline_name: Entity<InputState>,
@@ -135,6 +137,8 @@ enum UiEvent {
         status: GameStatus,
     },
     MinecraftFolderPicked(PathBuf),
+    JavaFilePicked(PathBuf),
+    JavaDiscovered(Vec<JavaInstallation>),
 }
 
 pub struct LauncherApp {
@@ -162,11 +166,16 @@ pub struct LauncherApp {
     notice: Option<Notice>,
     pending_account_removal: Option<String>,
     pending_minecraft_root: Option<PathBuf>,
+    pending_java_path: Option<PathBuf>,
+    java_installations: Vec<JavaInstallation>,
+    java_scan_running: bool,
+    java_scan_completed: bool,
     log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
     _version_search_subscription: Subscription,
     _minecraft_root_subscription: Subscription,
+    _java_path_subscription: Subscription,
     _app_lock: Option<InstanceLock>,
 }
 
@@ -238,11 +247,32 @@ impl LauncherApp {
                 }
             },
         );
+        let initial_java_path = settings
+            .default_java_path
+            .as_ref()
+            .map(|path| normalize_local_path_input(&path.to_string_lossy()))
+            .unwrap_or_default();
+        let java_path = text_input(
+            window,
+            cx,
+            "留空自动探测，或填写 Java 主目录 / java.exe",
+            &initial_java_path,
+        );
+        let java_path_subscription = cx.subscribe_in(
+            &java_path,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let inputs = FormInputs {
             instance_name: text_input(window, cx, "例如：原版生存", ""),
             version_id: text_input(window, cx, "例如：1.21.4 或快照 ID", ""),
             version_search,
             minecraft_root,
+            java_path,
             memory: text_input(
                 window,
                 cx,
@@ -281,6 +311,11 @@ impl LauncherApp {
                 let _ = warmup_tx.send(UiEvent::VersionsWarmed(manifest));
             }
         });
+        let java_tx = event_tx.clone();
+        runtime.spawn(async move {
+            let installations = discover_java(None).await;
+            let _ = java_tx.send(UiEvent::JavaDiscovered(installations));
+        });
 
         Self {
             runtime,
@@ -306,11 +341,16 @@ impl LauncherApp {
             notice: None,
             pending_account_removal: None,
             pending_minecraft_root: None,
+            pending_java_path: None,
+            java_installations: Vec::new(),
+            java_scan_running: true,
+            java_scan_completed: false,
             log_tail: String::new(),
             event_tx,
             _event_task: event_task,
             _version_search_subscription: version_search_subscription,
             _minecraft_root_subscription: minecraft_root_subscription,
+            _java_path_subscription: java_path_subscription,
             _app_lock: app_lock,
         }
     }
@@ -451,6 +491,15 @@ impl LauncherApp {
             UiEvent::MinecraftFolderPicked(path) => {
                 self.pending_minecraft_root = Some(path);
                 self.notice = None;
+            }
+            UiEvent::JavaFilePicked(path) => {
+                self.pending_java_path = Some(path);
+                self.notice = None;
+            }
+            UiEvent::JavaDiscovered(installations) => {
+                self.java_installations = installations;
+                self.java_scan_running = false;
+                self.java_scan_completed = true;
             }
         }
         cx.notify();
@@ -624,7 +673,7 @@ impl LauncherApp {
             mode,
             game_dir,
             content_root,
-            java_path: self.settings.default_java_path.clone(),
+            java_path: None,
             min_memory_mb: Some(min_memory_mb),
             max_memory_mb: Some(max_memory_mb),
             jvm_args,
@@ -776,7 +825,10 @@ impl LauncherApp {
                     None
                 };
                 let options = LaunchOptions {
-                    java_path: instance.java_path.clone(),
+                    java_path: instance
+                        .java_path
+                        .clone()
+                        .or_else(|| settings.default_java_path.clone()),
                     min_memory_mb: instance
                         .min_memory_mb
                         .unwrap_or(settings.default_min_memory_mb),
@@ -1035,9 +1087,21 @@ impl LauncherApp {
                 return;
             }
         };
+        let java_path = match resolve_java_path(
+            &input_value(&self.inputs.java_path, cx),
+            self.platform.java_executable_name(),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, error);
+                cx.notify();
+                return;
+            }
+        };
         let client_id = input_value(&self.inputs.msa_client_id, cx);
         self.settings.download_concurrency = concurrency;
         self.settings.minecraft_root = Some(root.clone());
+        self.settings.default_java_path = java_path.clone();
         self.settings.msa_client_id = (!client_id.is_empty()).then_some(client_id);
         let needs_local_scan = previous_root != root
             || self.settings.last_local_scan_root.as_deref() != Some(root.as_path());
@@ -1067,6 +1131,13 @@ impl LauncherApp {
         let root_text = root.to_string_lossy().into_owned();
         self.inputs.minecraft_root.update(cx, |state, cx| {
             state.set_value(root_text, window, cx);
+        });
+        let java_text = java_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.inputs.java_path.update(cx, |state, cx| {
+            state.set_value(java_text, window, cx);
         });
         match LauncherServices::new(self.paths.clone(), self.credentials.clone(), &self.settings) {
             Ok(services) => {
@@ -1217,6 +1288,40 @@ impl LauncherApp {
         });
         cx.notify();
     }
+    fn pick_java_file(&mut self, cx: &mut Context<Self>) {
+        let current = input_value(&self.inputs.java_path, cx);
+        let start = java_picker_start(&current, self.platform.java_executable_name());
+        let extensions: &'static [&'static str] = if self.platform.os == OsKind::Windows {
+            &["exe"]
+        } else {
+            &[]
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Some(path) =
+                launcher_platform::pick_file("选择 Java 可执行文件", start.as_deref(), extensions)
+                    .await
+            {
+                let _ = tx.send(UiEvent::JavaFilePicked(path));
+            }
+        });
+        cx.notify();
+    }
+
+    fn detect_java(&mut self, cx: &mut Context<Self>) {
+        if self.java_scan_running {
+            cx.notify();
+            return;
+        }
+        self.java_scan_running = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let installations = discover_java(None).await;
+            let _ = tx.send(UiEvent::JavaDiscovered(installations));
+        });
+        cx.notify();
+    }
+
     fn refresh_selected_log(&mut self, cx: &mut Context<Self>) {
         let Some(instance_id) = self.selected_instance_id.as_deref() else {
             self.set_notice(NoticeKind::Info, "请先选择一个实例");
@@ -2484,6 +2589,107 @@ impl LauncherApp {
             success,
             danger,
         );
+        let java_input = input_value(&self.inputs.java_path, cx);
+        let java_hint = render_java_path_hint(
+            &java_input,
+            self.platform.java_executable_name(),
+            muted_fg,
+            success,
+            danger,
+        );
+        let has_java_input = !normalize_local_path_input(&java_input).is_empty();
+        let java_installations = self.java_installations.clone();
+        let java_scan_running = self.java_scan_running;
+        let java_scan_completed = self.java_scan_completed;
+        let mut detected_java = v_flex().gap_2();
+        if java_scan_running {
+            detected_java = detected_java.child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("正在检测本机 Java…"),
+            );
+        } else if !java_installations.is_empty() {
+            detected_java = detected_java.child(
+                div()
+                    .text_sm()
+                    .font_bold()
+                    .child(format!("检测到 {} 个本机 Java", java_installations.len())),
+            );
+            for (index, installation) in java_installations.iter().take(8).cloned().enumerate() {
+                let path_text = installation.path.to_string_lossy().into_owned();
+                let fill_path = path_text.clone();
+                let version = installation
+                    .major_version
+                    .map(|major| format!("Java {major}"))
+                    .unwrap_or_else(|| "Java（版本未知）".into());
+                let vendor = installation.vendor.unwrap_or_else(|| "未知发行版".into());
+                detected_java = detected_java.child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(muted)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().font_bold().child(version))
+                                        .child(div().text_xs().text_color(muted_fg).child(vendor)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .min_w_0()
+                                        .child(path_text),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("settings-use-java-{index}"))
+                                .secondary()
+                                .label("填入")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let value = fill_path.clone();
+                                    this.inputs.java_path.update(cx, |state, cx| {
+                                        state.set_value(value, window, cx);
+                                    });
+                                    this.set_notice(
+                                        NoticeKind::Info,
+                                        "已填入 Java 路径，点击“保存并应用”生效",
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        } else if java_scan_completed {
+            detected_java = detected_java.child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("未自动检测到系统 Java，可手动选择 java.exe 或填写 Java 主目录。"),
+            );
+        } else {
+            detected_java = detected_java.child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("启动器会自动检测系统 Java，也可以手动指定路径。"),
+            );
+        }
+        let detected_java = detected_java.into_any_element();
 
         let theme_buttons = h_flex()
             .gap_2()
@@ -2572,6 +2778,84 @@ impl LauncherApp {
                             .text_xs()
                             .text_color(muted_fg)
                             .child("仅影响之后创建的实例；已有实例目录不会移动。"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().font_bold().child("Java 运行环境"))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .flex_wrap()
+                            .child(labeled_input(
+                                "Java 可执行文件或主目录",
+                                &self.inputs.java_path,
+                                430.,
+                            ))
+                            .child(
+                                Button::new("settings-browse-java")
+                                    .secondary()
+                                    .label("选择 Java…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_java_file(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-detect-java")
+                                    .secondary()
+                                    .label(if java_scan_running {
+                                        "检测中…"
+                                    } else {
+                                        "检测本机 Java"
+                                    })
+                                    .disabled(java_scan_running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.detect_java(cx);
+                                    })),
+                            )
+                            .when(has_java_input, |row| {
+                                row.child(
+                                    Button::new("settings-clear-java")
+                                        .ghost()
+                                        .label("清空")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.inputs.java_path.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                            });
+                                            this.notice = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(java_hint)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("settings-save-java")
+                                    .secondary()
+                                    .label("保存 Java 设置")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("会同时保存其他设置"),
+                            ),
+                    )
+                    .child(detected_java)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("留空时按版本要求使用 Mojang Runtime 或自动发现系统 Java；本机实例同样使用此设置。"),
                     ),
             )
             .child(
@@ -2822,6 +3106,12 @@ impl Render for LauncherApp {
                 state.set_value(value, window, cx);
             });
         }
+        if let Some(path) = self.pending_java_path.take() {
+            let value = path.to_string_lossy().into_owned();
+            self.inputs.java_path.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+            });
+        }
         if self.onboarding_open {
             self.render_onboarding(cx)
         } else {
@@ -2974,6 +3264,76 @@ fn merge_discovered_instances(
     }
 
     (total, added)
+}
+
+fn resolve_java_path(
+    raw: &str,
+    executable_name: &str,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let absolute = std::path::absolute(Path::new(&normalized))
+        .map_err(|error| format!("无法解析 Java 路径：{error}"))?;
+    if absolute.is_file() {
+        return Ok(Some(absolute));
+    }
+    if absolute.is_dir() {
+        let nested = absolute.join("bin").join(executable_name);
+        if nested.is_file() {
+            return Ok(Some(nested));
+        }
+        let direct = absolute.join(executable_name);
+        if direct.is_file() {
+            return Ok(Some(direct));
+        }
+        return Err(format!(
+            "目录中未找到 Java 可执行文件：{}",
+            nested.display()
+        ));
+    }
+    Err(format!("Java 路径不存在：{}", absolute.display()))
+}
+
+fn java_picker_start(raw: &str, executable_name: &str) -> Option<PathBuf> {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Ok(Some(path)) = resolve_java_path(&normalized, executable_name) {
+        return path.parent().map(Path::to_path_buf);
+    }
+    let path = std::path::absolute(Path::new(&normalized)).ok()?;
+    if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+    }
+}
+
+fn render_java_path_hint(
+    raw: &str,
+    executable_name: &str,
+    muted: Hsla,
+    success: Hsla,
+    danger: Hsla,
+) -> AnyElement {
+    let (text, color) = match resolve_java_path(raw, executable_name) {
+        Ok(Some(path)) => (format!("已指定 Java：{}", shorten_path(&path)), success),
+        Ok(None) => (
+            "留空时将按版本要求自动发现 Java 或使用 Mojang Runtime。".into(),
+            muted,
+        ),
+        Err(error) => (error, danger),
+    };
+    div()
+        .text_xs()
+        .text_color(color)
+        .child(text)
+        .into_any_element()
 }
 
 fn normalize_minecraft_root(raw: &str) -> std::result::Result<PathBuf, String> {

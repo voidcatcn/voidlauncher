@@ -10,6 +10,7 @@
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
 - 可靠性：SHA-1 强制校验、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
+- Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java；留空时按版本要求使用 Mojang Runtime 或系统 Java。
 - 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
 - 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
 - 实例：实例隔离 + 全局内容缓存，或共享 `.minecraft` 目录。
