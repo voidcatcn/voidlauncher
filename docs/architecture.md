@@ -1,0 +1,50 @@
+# Void Launcher 架构说明
+
+## 目标
+
+Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java Edition 启动器。首版只实现原版正式版与快照版，同时保留加载器、镜像与认证扩展点。
+
+## 核心原则
+
+- Minecraft 内核完全自研，不依赖第三方 Minecraft 启动器框架。
+- 平台差异集中在 `launcher-platform`，下载、安装、认证、启动逻辑不散落条件编译。
+- 安装采用 `Plan -> Execute -> Verify`，所有不可变内容进入共享缓存并按哈希去重。
+- 下载采用全局连接预算、文件级并行与大文件 HTTP Range 分片。
+- UI 只通过 `launcher-core` 门面访问内核，GPUI 主线程不执行阻塞 I/O。
+- 令牌只进入系统凭据库；密钥环不可用时降级为会话内保存。
+
+## Cargo 工作区
+
+- `launcher-core`：自研 Minecraft 内核，包括元数据解析、安装计划、并行下载、账户认证、Java Runtime、参数构建与进程监督。
+- `launcher-platform`：跨平台操作边界，包括标准目录、凭据库、文件锁、进程树、Java 探测、系统内存与浏览器打开。
+- `launcher-app`：GPUI + gpui-kit 桌面界面。
+
+## 已锁定的产品决策
+
+- 目标平台：Windows、macOS、Linux。
+- 版本：正式版 + 快照版；`old_beta` / `old_alpha` 后续扩展。
+- 认证：Microsoft 正版、用户可见离线账户、Yggdrasil / authlib-injector。
+- 目录：用户可选择“实例隔离 + 全局缓存”或共享 `.minecraft`；切换目录或手动重扫时读取 `versions/<版本>/<版本>.json`，导入本机已有实例并保留用户修改的内存、Java 与 JVM 参数。
+- 下载：文件级并行；文件 `>= 16 MiB` 时尝试 `8 MiB` 分片，单文件最多 `4` 并发，全局默认 `8` 连接；服务端不支持 Range 时降级单流。
+- 下载源：元数据只信官方；镜像只重写具有可信哈希的文件；回退官方源必须显式告警，禁止静默切换。
+- 续传：`.part` + sidecar，可跨重启续传，支持暂停、继续、取消与重试。
+- Java：优先 Mojang 托管 Runtime，同时发现系统 Java；需要 Java 17 的版本在缺少 Java 17 时回退 Java 21；设置页允许用户选择或输入 Java 可执行文件/主目录、全盘扫描本地固定磁盘，并可按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载 JDK，回退必须显式告警。
+- 生命周期：启动器单实例；不同游戏目录可并行启动，同一共享目录只允许一个运行进程。
+- 配置：JSON + schema 版本 + 原子写入 + 迁移；简体中文并保留 i18n key。
+- 首次启动：单页 OOBE 设置 Minecraft 根目录；`minecraft_root` 与 `onboarding_completed` 持久化到设置；更改只影响之后创建的实例。
+- 扩展：编译期 trait 扩展，不做动态插件 ABI；首版不自更新、不接新闻流、无遥测。
+
+## 安全边界
+
+- 不记录访问令牌、Refresh Token、Authorization 头等敏感信息。
+- 第三方镜像不接收认证请求。
+- 压缩包解压拒绝绝对路径、`..` 穿越、危险符号链接与越界目标。
+- 非官方服务器仅允许 HTTPS；本机开发地址可显式放行 HTTP。
+
+## 当前实现映射
+
+- `launcher-platform`：`AppPaths`、系统凭据库、`InstanceLock`、`ManagedProcess` / `ProcessControl`、Java 探测、`PlatformInfo`、原子写入与原生目录选择器。
+- `launcher-core`：`model`、`network`、`download`、`install`、`auth`、`launch`、`discovery`、`storage`、`services`、`extensions`。
+- `launcher-app`：GPUI + gpui-kit 单窗口界面与后台 Tokio 事件桥。
+- 扩展 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
+- Microsoft 登录使用系统浏览器回环回调；部署方需要提供自己的 Azure 公共客户端 ID，并在应用注册中配置 `http://localhost` 回环重定向。

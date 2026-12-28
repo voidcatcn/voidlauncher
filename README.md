@@ -1,0 +1,79 @@
+# Void Launcher
+
+使用 Rust、[GPUI](https://gpui.rs/) 与 [gpui-kit](https://gpui-kit.com/) 构建的跨平台 Minecraft Java Edition 启动器。
+
+详细设计与已锁定决策见 [docs/architecture.md](docs/architecture.md)。
+
+## 当前能力
+
+- 原版正式版与快照版：解析 Mojang `version_manifest_v2.json` 与版本 JSON。
+- 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
+- 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
+- 可靠性：SHA-1 强制校验、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
+- Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java，支持全盘扫描（带进度与取消）及下载 Java 8 / 17 / 21 / 25；下载按 GraalVM → Zulu → OpenJDK（Temurin）顺序显式回退，留空时按版本要求使用 Mojang Runtime 或系统 Java，Java 17 缺失时回退 Java 21。
+- 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
+- 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
+- 实例：实例隔离 + 全局内容缓存，或共享 `.minecraft` 目录。
+- 本机实例识别：扫描所选 `.minecraft/versions`，自动导入原版、Fabric、Forge、NeoForge、Quilt 版本，识别版本隔离目录与 `inheritsFrom` 继承元数据，并兼容 `<版本>-natives`。
+- 首次启动 OOBE：设置 Minecraft 根目录，默认位置已预填，可用系统文件夹选择器选择目录；后续可在设置页修改，已有实例不会被移动，选择目录后会自动扫描本机实例。
+- 启动：规则过滤、跨平台参数替换、natives 安全解压、进程组 / Windows Job Object 进程树回收、日志捕获与令牌脱敏。
+- 界面：主页、实例、版本安装、账户、设置；支持跟随系统 / 亮色 / 暗色主题。
+- 平台操作边界：`launcher-platform` 统一封装目录、凭据库、文件锁、进程树、Java 探测、系统内存、浏览器打开与原生目录选择器。
+
+## 工作区
+
+```text
+crates/
+  launcher-core/      自研 Minecraft 内核
+  launcher-platform/  跨平台操作系统适配
+  launcher-app/       GPUI + gpui-kit 桌面界面
+```
+
+## 构建与运行
+
+本机 Windows 构建使用仓库内的 `.cargo/config.toml`，以 `rust-lld` 链接：
+
+```powershell
+cargo build -p void-launcher
+cargo run -p void-launcher
+```
+
+运行测试：
+
+```powershell
+cargo test --workspace
+```
+
+仅手工执行的官方元数据联网冒烟：
+
+```powershell
+cargo test -p launcher-core --test live_metadata -- --ignored
+```
+
+## Microsoft 登录前置条件
+
+启动器不内置第三方 Azure 客户端 ID，也不应复用其他启动器的客户端 ID。使用 Microsoft 登录前：
+
+1. 在 Microsoft Entra / Azure 应用注册中创建桌面客户端应用。
+2. 在“移动和桌面应用程序”平台添加回环重定向 URI `http://localhost`。
+3. 将应用客户端 ID 填入 Void Launcher 的设置页并保存。
+4. 在账户页点击“打开浏览器登录 Microsoft”。
+
+登录通过系统浏览器完成，启动器不会接触 Microsoft 密码。Yggdrasil 登录无需该客户端 ID。
+
+## 首版边界
+
+- 暂不实现 Forge / NeoForge / Fabric / Quilt 加载器的下载安装与整合包管理；会识别并按现有元数据启动本机已有实例。
+- 暂不实现 `old_beta` / `old_alpha` 旧版本解析。
+- 暂不实现启动器自更新、新闻流、遥测、模组与整合包管理。
+- 移除实例记录不会删除游戏目录；共享缓存按保守策略保留。
+- 核心扩展点保留为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook` 方向。
+
+## 安全边界
+
+- 版本元数据只从官方端点读取；镜像仅重写具有可信校验和的文件。
+- 镜像失败改用 Mojang 官方源时必须在界面和任务记录中明确提示，不允许静默回退。
+- 认证与修改类请求永不走第三方镜像。
+- 非 HTTPS 地址只允许本机回环开发用途。
+- ZIP / ZIP Slip、绝对路径、`..` 与危险符号链接均被拒绝。
+- 启动参数日志会脱敏访问令牌。

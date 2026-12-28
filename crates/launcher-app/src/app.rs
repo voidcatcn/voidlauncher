@@ -1,0 +1,3940 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::*;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, IconName, Theme, ThemeMode,
+    button::{Button, ButtonVariants},
+    sidebar::{
+        Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
+        SidebarMenuItem,
+    },
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use launcher_core::{
+    AccountKind, AccountRecord, AccountsFile, AuthSession, ContentLayout, CoreError,
+    DownloadControl, DownloadEvent, DownloadProgress, DownloadedJava, GameDirectoryMode,
+    GameStatus, InstallRequest, InstalledVersion, InstanceRecord, InstanceSource, InstancesFile,
+    JavaDownloadEvent, JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService,
+    LauncherServices, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
+    discover_local_versions, save_accounts, save_instances, save_settings, split_arguments,
+};
+use launcher_platform::{
+    AppPaths, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress, JavaSource,
+    OsKind, PlatformInfo, discover_java, fixed_disk_roots, inspect_java,
+    normalize_local_path_input, scan_java_candidates,
+};
+use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::mpsc;
+
+pub struct AppBootstrap {
+    pub runtime: TokioHandle,
+    pub paths: AppPaths,
+    pub platform: PlatformInfo,
+    pub credentials: Arc<dyn CredentialStore>,
+    pub settings: launcher_core::LauncherSettings,
+    pub accounts: AccountsFile,
+    pub instances: InstancesFile,
+    pub services: LauncherServices,
+    pub app_lock: Option<InstanceLock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Instances,
+    Versions,
+    Accounts,
+    Settings,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Home => "主页",
+            Self::Instances => "实例",
+            Self::Versions => "版本安装",
+            Self::Accounts => "账户",
+            Self::Settings => "设置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct Notice {
+    kind: NoticeKind,
+    text: String,
+}
+
+struct FormInputs {
+    instance_name: Entity<InputState>,
+    version_id: Entity<InputState>,
+    version_search: Entity<InputState>,
+    minecraft_root: Entity<InputState>,
+    java_path: Entity<InputState>,
+    memory: Entity<InputState>,
+    jvm_args: Entity<InputState>,
+    offline_name: Entity<InputState>,
+    ygg_server: Entity<InputState>,
+    ygg_username: Entity<InputState>,
+    ygg_password: Entity<InputState>,
+    msa_client_id: Entity<InputState>,
+    concurrency: Entity<InputState>,
+}
+
+#[derive(Default)]
+struct JavaDownloadUi {
+    active: bool,
+    major: Option<u32>,
+    source: Option<JavaDownloadSource>,
+    stage: String,
+    downloaded: u64,
+    total: Option<u64>,
+    recent: Vec<String>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
+struct DownloadUi {
+    active: bool,
+    paused: bool,
+    cancelling: bool,
+    control: Option<DownloadControl>,
+    progress: DownloadProgress,
+    recent: Vec<String>,
+    last_progress_notify: Option<Instant>,
+}
+
+enum TaskError {
+    Cancelled,
+    Message(String),
+}
+
+struct RunningView {
+    game: RunningGame,
+    status: GameStatus,
+}
+
+enum UiEvent {
+    VersionsLoaded(std::result::Result<VersionManifest, String>),
+    VersionsWarmed(VersionManifest),
+    Download(DownloadEvent),
+    InstallFinished {
+        instance_id: String,
+        result: std::result::Result<InstalledVersion, TaskError>,
+    },
+    AuthSucceeded {
+        record: AccountRecord,
+        session: AuthSession,
+    },
+    AuthFailed(String),
+    GameStarted {
+        instance_id: String,
+        result: std::result::Result<RunningGame, String>,
+    },
+    GameStatus {
+        instance_id: String,
+        status: GameStatus,
+    },
+    MinecraftFolderPicked(PathBuf),
+    JavaFilePicked(PathBuf),
+    JavaDiscovered(Vec<JavaInstallation>),
+    JavaDiskScanProgress(JavaScanProgress),
+    JavaDiskScanFinished {
+        installations: Vec<JavaInstallation>,
+        scanned_directories: u64,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    JavaDownload(JavaDownloadEvent),
+    JavaDownloadFinished {
+        major: u32,
+        result: std::result::Result<DownloadedJava, TaskError>,
+    },
+}
+
+pub struct LauncherApp {
+    runtime: TokioHandle,
+    paths: AppPaths,
+    platform: PlatformInfo,
+    credentials: Arc<dyn CredentialStore>,
+    services: LauncherServices,
+    settings: launcher_core::LauncherSettings,
+    accounts: AccountsFile,
+    instances: InstancesFile,
+    sessions: HashMap<String, AuthSession>,
+    page: Page,
+    onboarding_open: bool,
+    inputs: FormInputs,
+    // UI state
+    versions: Vec<VersionSummary>,
+    versions_loaded: bool,
+    versions_loading: bool,
+    show_snapshots: bool,
+    instance_isolated: bool,
+    selected_instance_id: Option<String>,
+    running: HashMap<String, RunningView>,
+    download: DownloadUi,
+    notice: Option<Notice>,
+    pending_account_removal: Option<String>,
+    pending_minecraft_root: Option<PathBuf>,
+    pending_java_path: Option<PathBuf>,
+    java_installations: Vec<JavaInstallation>,
+    java_scan_running: bool,
+    java_scan_completed: bool,
+    java_disk_scan_running: bool,
+    java_disk_scan_inspecting: bool,
+    java_disk_scan_current: Option<PathBuf>,
+    java_disk_scan_directories: u64,
+    java_disk_scan_candidates: usize,
+    java_disk_scan_cancel: Option<Arc<AtomicBool>>,
+    java_download: JavaDownloadUi,
+    log_tail: String,
+    event_tx: mpsc::UnboundedSender<UiEvent>,
+    _event_task: Task<()>,
+    _version_search_subscription: Subscription,
+    _minecraft_root_subscription: Subscription,
+    _java_path_subscription: Subscription,
+    _app_lock: Option<InstanceLock>,
+}
+
+impl LauncherApp {
+    pub fn new(bootstrap: AppBootstrap, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let AppBootstrap {
+            runtime,
+            paths,
+            platform,
+            credentials,
+            mut settings,
+            accounts,
+            mut instances,
+            services,
+            app_lock,
+        } = bootstrap;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let event_task = cx.spawn(async move |this, cx| {
+            while let Some(event) = event_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| app.handle_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let current_root = settings.effective_minecraft_root(&paths);
+        if settings.onboarding_completed
+            && settings.last_local_scan_root.as_deref() != Some(current_root.as_path())
+        {
+            let (total, added) =
+                merge_discovered_instances(&mut instances, &current_root, &settings);
+            settings.last_local_scan_root = Some(current_root.clone());
+            if let Err(error) = save_instances(paths.instances_file(), &instances) {
+                tracing::warn!(%error, "failed to save discovered local instances");
+            }
+            if let Err(error) = save_settings(paths.settings_file(), &settings) {
+                tracing::warn!(%error, "failed to persist local instance scan marker");
+            }
+            tracing::info!(total, added, root = %current_root.display(), "scanned local Minecraft versions");
+        }
+
+        let initial_minecraft_root = settings.effective_minecraft_root(&paths);
+        let initial_minecraft_root = initial_minecraft_root.to_string_lossy().into_owned();
+        let version_search = text_input(window, cx, "搜索版本 ID，例如 1.21.4", "");
+        let version_search_subscription = cx.subscribe_in(
+            &version_search,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let minecraft_root = text_input(
+            window,
+            cx,
+            "例如：D:/Minecraft/.minecraft",
+            &initial_minecraft_root,
+        );
+        let minecraft_root_subscription = cx.subscribe_in(
+            &minecraft_root,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let initial_java_path = settings
+            .default_java_path
+            .as_ref()
+            .map(|path| normalize_local_path_input(&path.to_string_lossy()))
+            .unwrap_or_default();
+        let java_path = text_input(
+            window,
+            cx,
+            "留空自动探测，或填写 Java 主目录 / java.exe",
+            &initial_java_path,
+        );
+        let java_path_subscription = cx.subscribe_in(
+            &java_path,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let inputs = FormInputs {
+            instance_name: text_input(window, cx, "例如：原版生存", ""),
+            version_id: text_input(window, cx, "例如：1.21.4 或快照 ID", ""),
+            version_search,
+            minecraft_root,
+            java_path,
+            memory: text_input(
+                window,
+                cx,
+                "最大内存（MiB）",
+                &settings.default_max_memory_mb.to_string(),
+            ),
+            jvm_args: text_input(window, cx, "附加 JVM 参数（可选）", ""),
+            offline_name: text_input(window, cx, "3–16 位字母、数字或下划线", ""),
+            ygg_server: text_input(window, cx, "https://example.com/api/yggdrasil", ""),
+            ygg_username: text_input(window, cx, "邮箱或用户名", ""),
+            ygg_password: password_input(window, cx, "密码"),
+            msa_client_id: text_input(
+                window,
+                cx,
+                "Azure 应用客户端 ID",
+                settings.msa_client_id.as_deref().unwrap_or(""),
+            ),
+            concurrency: text_input(
+                window,
+                cx,
+                "1–32，默认 8",
+                &settings.download_concurrency.to_string(),
+            ),
+        };
+        let selected_instance_id = instances
+            .instances
+            .first()
+            .map(|instance| instance.id.clone());
+        let theme = settings.theme;
+        let onboarding_open = !settings.onboarding_completed;
+        apply_theme(theme, Some(window), cx);
+        let warmup_services = services.clone();
+        let warmup_tx = event_tx.clone();
+        runtime.spawn(async move {
+            if let Ok(manifest) = warmup_services.fetch_manifest(false).await {
+                let _ = warmup_tx.send(UiEvent::VersionsWarmed(manifest));
+            }
+        });
+        let java_tx = event_tx.clone();
+        runtime.spawn(async move {
+            let installations = discover_java(None).await;
+            let _ = java_tx.send(UiEvent::JavaDiscovered(installations));
+        });
+
+        Self {
+            runtime,
+            paths,
+            platform,
+            credentials,
+            services,
+            settings,
+            accounts,
+            instances,
+            sessions: HashMap::new(),
+            page: Page::Home,
+            onboarding_open,
+            inputs,
+            versions: Vec::new(),
+            versions_loaded: false,
+            versions_loading: false,
+            show_snapshots: false,
+            instance_isolated: true,
+            selected_instance_id,
+            running: HashMap::new(),
+            download: DownloadUi::default(),
+            notice: None,
+            pending_account_removal: None,
+            pending_minecraft_root: None,
+            pending_java_path: None,
+            java_installations: Vec::new(),
+            java_scan_running: true,
+            java_scan_completed: false,
+            java_disk_scan_running: false,
+            java_disk_scan_inspecting: false,
+            java_disk_scan_current: None,
+            java_disk_scan_directories: 0,
+            java_disk_scan_candidates: 0,
+            java_disk_scan_cancel: None,
+            java_download: JavaDownloadUi::default(),
+            log_tail: String::new(),
+            event_tx,
+            _event_task: event_task,
+            _version_search_subscription: version_search_subscription,
+            _minecraft_root_subscription: minecraft_root_subscription,
+            _java_path_subscription: java_path_subscription,
+            _app_lock: app_lock,
+        }
+    }
+
+    fn set_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    fn handle_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+        match event {
+            UiEvent::VersionsLoaded(result) => {
+                self.versions_loading = false;
+                match result {
+                    Ok(manifest) => {
+                        let count = manifest.versions.len();
+                        self.versions = manifest.versions;
+                        self.versions_loaded = true;
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!("已载入 {count} 个 Minecraft 版本"),
+                        );
+                    }
+                    Err(error) => {
+                        self.set_notice(NoticeKind::Error, format!("版本列表加载失败：{error}"))
+                    }
+                }
+            }
+            UiEvent::VersionsWarmed(manifest) => {
+                if !self.versions_loaded {
+                    self.versions = manifest.versions;
+                    self.versions_loaded = true;
+                }
+            }
+            UiEvent::Download(event) => {
+                if self.apply_download_event(event) {
+                    cx.notify();
+                }
+                return;
+            }
+            UiEvent::InstallFinished {
+                instance_id,
+                result,
+            } => {
+                self.download.active = false;
+                self.download.paused = false;
+                self.download.cancelling = false;
+                self.download.control = None;
+                self.download.last_progress_notify = None;
+                match result {
+                    Ok(installed) => {
+                        self.selected_instance_id = Some(instance_id);
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!("{} 安装完成，可以启动", installed.version_id),
+                        );
+                    }
+                    Err(TaskError::Cancelled) => {
+                        self.set_notice(NoticeKind::Info, "下载已取消，已保留临时分片以便下次续传")
+                    }
+                    Err(TaskError::Message(error)) => {
+                        self.set_notice(NoticeKind::Error, format!("安装失败：{error}"))
+                    }
+                }
+            }
+            UiEvent::AuthSucceeded { record, session } => {
+                let name = record.username.clone();
+                let persisted = session.persisted;
+                self.sessions.insert(record.id.clone(), session);
+                self.accounts.upsert(record.clone());
+                self.accounts.active_account_id = Some(record.id);
+                if let Err(error) = save_accounts(self.paths.accounts_file(), &self.accounts) {
+                    self.set_notice(NoticeKind::Error, format!("账户已登录但保存失败：{error}"));
+                } else if persisted {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("账户 {name} 已登录并设为当前账户"),
+                    );
+                } else {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("账户 {name} 已登录；系统凭据库不可用，令牌仅在本次会话保存"),
+                    );
+                }
+            }
+            UiEvent::AuthFailed(error) => {
+                self.set_notice(NoticeKind::Error, format!("登录失败：{error}"))
+            }
+            UiEvent::GameStarted {
+                instance_id,
+                result,
+            } => match result {
+                Ok(game) => {
+                    let log_file = game.log_file.clone();
+                    self.running.insert(
+                        instance_id.clone(),
+                        RunningView {
+                            game,
+                            status: GameStatus::Running,
+                        },
+                    );
+                    self.log_tail = read_log_tail(&log_file, 24 * 1024).unwrap_or_default();
+                    self.set_notice(NoticeKind::Success, "Minecraft 已启动");
+                }
+                Err(error) => self.set_notice(NoticeKind::Error, format!("启动失败：{error}")),
+            },
+            UiEvent::GameStatus {
+                instance_id,
+                status,
+            } => {
+                if let Some(view) = self.running.get_mut(&instance_id) {
+                    view.status = status.clone();
+                    self.log_tail =
+                        read_log_tail(&view.game.log_file, 24 * 1024).unwrap_or_default();
+                    match status {
+                        GameStatus::Exited { code, success } => {
+                            if success {
+                                self.set_notice(NoticeKind::Info, "游戏已正常退出");
+                            } else {
+                                self.set_notice(
+                                    NoticeKind::Error,
+                                    format!(
+                                        "游戏异常退出，退出码：{}",
+                                        code.map_or("未知".into(), |value| value.to_string())
+                                    ),
+                                );
+                            }
+                        }
+                        GameStatus::Failed(error) => {
+                            self.set_notice(NoticeKind::Error, format!("游戏进程失败：{error}"));
+                        }
+                        GameStatus::Running => {}
+                    }
+                }
+            }
+            UiEvent::MinecraftFolderPicked(path) => {
+                self.pending_minecraft_root = Some(path);
+                self.notice = None;
+            }
+            UiEvent::JavaFilePicked(path) => {
+                self.pending_java_path = Some(path);
+                self.notice = None;
+            }
+            UiEvent::JavaDiscovered(installations) => {
+                self.merge_java_installations(installations);
+                self.java_scan_running = false;
+                self.java_scan_completed = true;
+            }
+            UiEvent::JavaDiskScanProgress(progress) => {
+                self.java_disk_scan_inspecting = progress.root.as_os_str().is_empty();
+                self.java_disk_scan_current = Some(progress.current);
+                self.java_disk_scan_directories = progress.scanned_directories;
+                self.java_disk_scan_candidates = progress.candidate_count;
+            }
+            UiEvent::JavaDiskScanFinished {
+                installations,
+                scanned_directories,
+                cancelled,
+                error,
+            } => {
+                let found = installations.len();
+                self.merge_java_installations(installations);
+                self.java_disk_scan_running = false;
+                self.java_disk_scan_inspecting = false;
+                self.java_disk_scan_current = None;
+                self.java_disk_scan_cancel = None;
+                if let Some(error) = error {
+                    self.set_notice(NoticeKind::Error, format!("全盘 Java 扫描失败：{error}"));
+                } else if cancelled {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("全盘扫描已取消，已检查 {scanned_directories} 个目录"),
+                    );
+                } else {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!(
+                            "全盘扫描完成：检查 {scanned_directories} 个目录，识别 {found} 个 Java"
+                        ),
+                    );
+                }
+            }
+            UiEvent::JavaDownload(event) => {
+                self.apply_java_download_event(event);
+            }
+            UiEvent::JavaDownloadFinished { major, result } => {
+                self.java_download.active = false;
+                self.java_download.cancel = None;
+                match result {
+                    Ok(downloaded) => {
+                        let source = downloaded.source.label();
+                        let path = downloaded.installation.path.clone();
+                        self.merge_java_installations(vec![downloaded.installation]);
+                        self.settings.default_java_path = Some(path.clone());
+                        self.pending_java_path = Some(path);
+                        self.java_download.stage = format!("Java {major} 下载完成（{source}）");
+                        self.java_download
+                            .recent
+                            .push(format!("下载完成：Java {major}（{source}）"));
+                        if let Err(error) =
+                            save_settings(self.paths.settings_file(), &self.settings)
+                        {
+                            self.set_notice(
+                                NoticeKind::Error,
+                                format!("Java 已下载，但默认 Java 保存失败：{error}"),
+                            );
+                        } else {
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!("Java {major} 下载完成（{source}），已设为默认 Java"),
+                            );
+                        }
+                    }
+                    Err(TaskError::Cancelled) => {
+                        self.java_download.stage = "下载已取消".into();
+                        self.java_download.recent.push("下载已取消".into());
+                        self.set_notice(NoticeKind::Info, "Java 下载已取消");
+                    }
+                    Err(TaskError::Message(error)) => {
+                        self.java_download.stage = "下载失败".into();
+                        self.java_download.recent.push(format!("下载失败：{error}"));
+                        self.set_notice(NoticeKind::Error, format!("Java 下载失败：{error}"));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_download_event(&mut self, event: DownloadEvent) -> bool {
+        match event {
+            DownloadEvent::TaskQueued { .. }
+            | DownloadEvent::TaskStarted { .. }
+            | DownloadEvent::TaskProgress { .. } => false,
+            DownloadEvent::OfficialFallback { id } => {
+                self.download
+                    .recent
+                    .push(format!("下载源回退：{id} → Mojang 官方源"));
+                self.trim_recent_downloads();
+                self.notice = Some(Notice {
+                    kind: NoticeKind::Warning,
+                    text: "镜像源下载失败，已切换到 Mojang 官方源继续下载。".into(),
+                });
+                true
+            }
+            DownloadEvent::TaskCompleted { id, reused } => {
+                self.download.recent.push(if reused {
+                    format!("已复用 {id}")
+                } else {
+                    format!("已完成 {id}")
+                });
+                self.trim_recent_downloads();
+                true
+            }
+            DownloadEvent::TaskRetrying {
+                id,
+                attempt,
+                message,
+                delay_ms,
+            } => {
+                self.download.recent.push(format!(
+                    "重试 {id} 第 {attempt} 次，{}ms 后继续：{message}",
+                    delay_ms
+                ));
+                self.trim_recent_downloads();
+                true
+            }
+            DownloadEvent::Overall(progress) => {
+                self.download.progress = progress;
+                let now = Instant::now();
+                let should_notify = self.download.last_progress_notify.map_or(true, |last| {
+                    now.duration_since(last) >= Duration::from_millis(100)
+                });
+                if should_notify {
+                    self.download.last_progress_notify = Some(now);
+                }
+                should_notify
+            }
+        }
+    }
+
+    fn trim_recent_downloads(&mut self) {
+        if self.download.recent.len() > 8 {
+            let remove = self.download.recent.len() - 8;
+            self.download.recent.drain(0..remove);
+        }
+    }
+}
+
+fn text_input(
+    window: &mut Window,
+    cx: &mut Context<LauncherApp>,
+    placeholder: &'static str,
+    initial: &str,
+) -> Entity<InputState> {
+    let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    if !initial.is_empty() {
+        state.update(cx, |state, cx| state.set_value(initial, window, cx));
+    }
+    state
+}
+
+fn password_input(
+    window: &mut Window,
+    cx: &mut Context<LauncherApp>,
+    placeholder: &'static str,
+) -> Entity<InputState> {
+    let state = text_input(window, cx, placeholder, "");
+    state.update(cx, |state, cx| state.set_masked(true, window, cx));
+    state
+}
+
+fn apply_theme(theme: ThemePreference, window: Option<&mut Window>, cx: &mut Context<LauncherApp>) {
+    let mode = match theme {
+        ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::Dark => ThemeMode::Dark,
+        ThemePreference::System => window
+            .as_ref()
+            .map(|window| ThemeMode::from(window.appearance()))
+            .unwrap_or(ThemeMode::Light),
+    };
+    Theme::change(mode, window, cx);
+}
+
+fn input_value(input: &Entity<InputState>, cx: &Context<LauncherApp>) -> String {
+    input.read(cx).value().trim().to_owned()
+}
+
+fn read_log_tail(path: &Path, max_bytes: usize) -> launcher_core::Result<String> {
+    launcher_core::launch::read_log_tail(path, max_bytes)
+}
+
+impl LauncherApp {
+    fn refresh_versions(&mut self, cx: &mut Context<Self>) {
+        if self.versions_loading {
+            return;
+        }
+        self.versions_loading = true;
+        self.set_notice(NoticeKind::Info, "正在从 Mojang 获取版本列表…");
+        let services = self.services.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = services
+                .fetch_manifest(true)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(UiEvent::VersionsLoaded(result));
+        });
+        cx.notify();
+    }
+
+    fn create_and_install(&mut self, cx: &mut Context<Self>) {
+        let version_id = input_value(&self.inputs.version_id, cx);
+        if version_id.is_empty() {
+            self.set_notice(NoticeKind::Error, "请填写要安装的 Minecraft 版本 ID");
+            cx.notify();
+            return;
+        }
+        let max_memory_mb = match input_value(&self.inputs.memory, cx).parse::<u32>() {
+            Ok(value) if value >= 256 => value,
+            _ => {
+                self.set_notice(
+                    NoticeKind::Error,
+                    "最大内存必须是大于等于 256 的整数（MiB）",
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let min_memory_mb = 512.min(max_memory_mb);
+        let mut name = input_value(&self.inputs.instance_name, cx);
+        if name.is_empty() {
+            name = version_id.clone();
+        }
+        let id = format!(
+            "instance-{}-{}",
+            Utc::now().timestamp_millis(),
+            self.instances.instances.len()
+        );
+        let game_base = self.settings.effective_minecraft_root(&self.paths);
+        let (mode, content_root, game_dir) = if self.instance_isolated {
+            (
+                GameDirectoryMode::Isolated,
+                self.paths.data_dir().join("content"),
+                game_base.join("instances").join(&id),
+            )
+        } else {
+            (GameDirectoryMode::Shared, game_base.clone(), game_base)
+        };
+        let jvm_args = split_arguments(&input_value(&self.inputs.jvm_args, cx));
+        let record = InstanceRecord {
+            id,
+            name,
+            version_id,
+            mode,
+            game_dir,
+            content_root,
+            java_path: None,
+            min_memory_mb: Some(min_memory_mb),
+            max_memory_mb: Some(max_memory_mb),
+            jvm_args,
+            created_at: Utc::now(),
+            last_played_at: None,
+            source: InstanceSource::Managed,
+            loader: None,
+        };
+        self.start_install(record, cx);
+    }
+
+    fn install_existing(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        let Some(record) = self.instances.get(instance_id).cloned() else {
+            self.set_notice(NoticeKind::Error, "找不到要安装的实例");
+            cx.notify();
+            return;
+        };
+        self.start_install(record, cx);
+    }
+
+    fn start_install(&mut self, record: InstanceRecord, cx: &mut Context<Self>) {
+        if self.download.active {
+            self.set_notice(
+                NoticeKind::Error,
+                "已有下载任务正在进行，请先等待、暂停或取消",
+            );
+            cx.notify();
+            return;
+        }
+        self.instances.upsert(record.clone());
+        if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
+            self.set_notice(NoticeKind::Error, format!("实例保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        self.selected_instance_id = Some(record.id.clone());
+        let control = DownloadControl::new();
+        self.download = DownloadUi {
+            active: true,
+            paused: false,
+            cancelling: false,
+            control: Some(control.clone()),
+            progress: DownloadProgress::default(),
+            recent: Vec::new(),
+            last_progress_notify: None,
+        };
+        self.notice = None;
+
+        let services = self.services.clone();
+        let tx = self.event_tx.clone();
+        let cache_dir = self.paths.cache_dir().to_path_buf();
+        let instance_id = record.id.clone();
+        let request = InstallRequest {
+            version_id: record.version_id.clone(),
+            layout: ContentLayout::isolated(record.content_root, record.game_dir),
+            cache_dir,
+            force_metadata_refresh: true,
+        };
+        self.runtime.spawn(async move {
+            let (download_tx, mut download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+            let forward_tx = tx.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = download_rx.recv().await {
+                    let _ = forward_tx.send(UiEvent::Download(event));
+                }
+            });
+            let result = services
+                .installer()
+                .install_version(request, control, Some(download_tx))
+                .await
+                .map_err(|error| match error {
+                    launcher_core::CoreError::Cancelled => TaskError::Cancelled,
+                    other => TaskError::Message(other.to_string()),
+                });
+            forward.abort();
+            let _ = tx.send(UiEvent::InstallFinished {
+                instance_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn launch_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        let Some(instance) = self.instances.get(instance_id).cloned() else {
+            self.set_notice(NoticeKind::Error, "找不到要启动的实例");
+            cx.notify();
+            return;
+        };
+        let Some(account) = self.accounts.active().cloned() else {
+            self.set_notice(NoticeKind::Error, "请先在账户页添加并选择一个账户");
+            cx.notify();
+            return;
+        };
+        if self
+            .running
+            .get(instance_id)
+            .is_some_and(|view| view.status == GameStatus::Running)
+        {
+            self.set_notice(NoticeKind::Info, "该实例已经在运行");
+            cx.notify();
+            return;
+        }
+
+        self.set_notice(NoticeKind::Info, "正在准备认证与启动参数…");
+        let services = self.services.clone();
+        let settings = self.settings.clone();
+        let tx = self.event_tx.clone();
+        let instance_id_for_task = instance_id.to_owned();
+        self.runtime.spawn(async move {
+            let result = async {
+                let layout = ContentLayout::isolated(
+                    instance.content_root.clone(),
+                    instance.game_dir.clone(),
+                );
+                let session = match account.kind {
+                    AccountKind::Offline => services
+                        .auth()
+                        .login_offline(&account.username)
+                        .map(|(_, session)| session)
+                        .map_err(|error| error.to_string())?,
+                    AccountKind::Microsoft | AccountKind::Yggdrasil => services
+                        .auth()
+                        .refresh(&account, settings.msa_client_id.as_deref())
+                        .await
+                        .map_err(|error| error.to_string())?,
+                };
+                let installed = LaunchService::load_installed(&layout, &instance.version_id).ok();
+                let metadata = LaunchService::load_installed_metadata(
+                    &layout,
+                    &instance.version_id,
+                )
+                .map_err(|error| {
+                    if installed.is_none() && !layout.version_json(&instance.version_id).is_file() {
+                        "实例尚未安装，请先准备运行环境".to_owned()
+                    } else {
+                        format!("版本元数据损坏：{error}")
+                    }
+                })?;
+                let injector = if account.kind == AccountKind::Yggdrasil {
+                    Some(
+                        services
+                            .installer()
+                            .ensure_authlib_injector(&layout, DownloadControl::new(), None)
+                            .await
+                            .map_err(|error| format!("authlib-injector 准备失败：{error}"))?,
+                    )
+                } else {
+                    None
+                };
+                let options = LaunchOptions {
+                    java_path: instance
+                        .java_path
+                        .clone()
+                        .or_else(|| settings.default_java_path.clone()),
+                    min_memory_mb: instance
+                        .min_memory_mb
+                        .unwrap_or(settings.default_min_memory_mb),
+                    max_memory_mb: instance
+                        .max_memory_mb
+                        .unwrap_or(settings.default_max_memory_mb),
+                    jvm_args: instance.jvm_args.clone(),
+                    resolution: None,
+                    fullscreen: false,
+                    quick_play_multiplayer: None,
+                    launcher_name: "Void Launcher".into(),
+                    launcher_version: env!("CARGO_PKG_VERSION").into(),
+                };
+                let game = services
+                    .launch()
+                    .launch(
+                        &metadata,
+                        &layout,
+                        &session,
+                        &options,
+                        installed
+                            .as_ref()
+                            .and_then(|installed| installed.runtime_java.as_deref()),
+                        injector.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut status = game.subscribe();
+                let status_tx = tx.clone();
+                let status_instance = instance_id_for_task.clone();
+                tokio::spawn(async move {
+                    while status.changed().await.is_ok() {
+                        let value = status.borrow().clone();
+                        let finished =
+                            matches!(value, GameStatus::Exited { .. } | GameStatus::Failed(_));
+                        let _ = status_tx.send(UiEvent::GameStatus {
+                            instance_id: status_instance.clone(),
+                            status: value,
+                        });
+                        if finished {
+                            break;
+                        }
+                    }
+                });
+                Ok::<RunningGame, String>(game)
+            }
+            .await;
+            let _ = tx.send(UiEvent::GameStarted {
+                instance_id: instance_id_for_task,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn stop_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.running.get(instance_id) else {
+            self.set_notice(NoticeKind::Info, "该实例当前没有运行中的进程");
+            cx.notify();
+            return;
+        };
+        match view.game.stop() {
+            Ok(()) => self.set_notice(NoticeKind::Info, "已请求停止游戏进程树"),
+            Err(error) => self.set_notice(NoticeKind::Error, format!("停止失败：{error}")),
+        }
+        cx.notify();
+    }
+
+    fn add_offline_account(&mut self, cx: &mut Context<Self>) {
+        let name = input_value(&self.inputs.offline_name, cx);
+        match self.services.auth().login_offline(&name) {
+            Ok((record, session)) => {
+                let id = record.id.clone();
+                self.accounts.upsert(record);
+                self.accounts.active_account_id = Some(id.clone());
+                self.sessions.insert(id, session);
+                match save_accounts(self.paths.accounts_file(), &self.accounts) {
+                    Ok(()) => {
+                        self.set_notice(NoticeKind::Success, format!("离线账户 {name} 已添加"))
+                    }
+                    Err(error) => {
+                        self.set_notice(NoticeKind::Error, format!("账户保存失败：{error}"))
+                    }
+                }
+            }
+            Err(error) => self.set_notice(NoticeKind::Error, error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn start_yggdrasil_login(&mut self, cx: &mut Context<Self>) {
+        let server = input_value(&self.inputs.ygg_server, cx);
+        let username = input_value(&self.inputs.ygg_username, cx);
+        let password = input_value(&self.inputs.ygg_password, cx);
+        if server.is_empty() || username.is_empty() || password.is_empty() {
+            self.set_notice(
+                NoticeKind::Error,
+                "Yggdrasil 服务器、用户名和密码都不能为空",
+            );
+            cx.notify();
+            return;
+        }
+        let auth = self.services.auth().clone();
+        let tx = self.event_tx.clone();
+        self.set_notice(NoticeKind::Info, "正在登录 Yggdrasil 认证服务器…");
+        self.runtime.spawn(async move {
+            match auth.login_yggdrasil(&server, &username, &password).await {
+                Ok((record, session)) => {
+                    let _ = tx.send(UiEvent::AuthSucceeded { record, session });
+                }
+                Err(error) => {
+                    let _ = tx.send(UiEvent::AuthFailed(error.to_string()));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
+        let client_id = {
+            let entered = input_value(&self.inputs.msa_client_id, cx);
+            if entered.is_empty() {
+                self.settings.msa_client_id.clone().unwrap_or_default()
+            } else {
+                entered
+            }
+        };
+        if client_id.is_empty() {
+            self.set_notice(
+                NoticeKind::Error,
+                "Microsoft 登录需要先在设置页填写 Azure 应用客户端 ID",
+            );
+            cx.notify();
+            return;
+        }
+        let auth = self.services.auth().clone();
+        let tx = self.event_tx.clone();
+        self.set_notice(NoticeKind::Info, "已打开系统浏览器，请完成 Microsoft 登录…");
+        self.runtime.spawn(async move {
+            match auth.login_microsoft(&client_id).await {
+                Ok((record, session)) => {
+                    let _ = tx.send(UiEvent::AuthSucceeded { record, session });
+                }
+                Err(error) => {
+                    let _ = tx.send(UiEvent::AuthFailed(error.to_string()));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn activate_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        self.pending_account_removal = None;
+        if self.accounts.set_active(account_id) {
+            if let Err(error) = save_accounts(self.paths.accounts_file(), &self.accounts) {
+                self.set_notice(NoticeKind::Error, format!("账户切换保存失败：{error}"));
+            } else {
+                self.set_notice(NoticeKind::Success, "已切换当前账户");
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        if self.pending_account_removal.as_deref() != Some(account_id) {
+            self.pending_account_removal = Some(account_id.to_owned());
+            self.set_notice(
+                NoticeKind::Info,
+                "再次点击“确认移除”将删除该账户以及本机保存的令牌",
+            );
+            cx.notify();
+            return;
+        }
+
+        let Some(account) = self
+            .accounts
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .cloned()
+        else {
+            self.pending_account_removal = None;
+            self.set_notice(NoticeKind::Error, "找不到要移除的账户");
+            cx.notify();
+            return;
+        };
+
+        let mut updated = self.accounts.clone();
+        if !updated.remove(account_id) {
+            self.pending_account_removal = None;
+            self.set_notice(NoticeKind::Error, "账户已经不存在");
+            cx.notify();
+            return;
+        }
+
+        match save_accounts(self.paths.accounts_file(), &updated) {
+            Ok(()) => {
+                self.services.auth().forget_secret(account_id, account.kind);
+                self.sessions.remove(account_id);
+                self.accounts = updated;
+                self.pending_account_removal = None;
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已移除账户 {}", account.username),
+                );
+            }
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, format!("账户移除保存失败：{error}"));
+            }
+        }
+        cx.notify();
+    }
+    fn select_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        if self.instances.get(instance_id).is_some() {
+            self.selected_instance_id = Some(instance_id.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn remove_instance_record(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        if self
+            .running
+            .get(instance_id)
+            .is_some_and(|view| view.status == GameStatus::Running)
+        {
+            self.set_notice(NoticeKind::Error, "运行中的实例不能移除记录，请先停止游戏");
+            cx.notify();
+            return;
+        }
+        if self.instances.remove(instance_id).is_some() {
+            if self.selected_instance_id.as_deref() == Some(instance_id) {
+                self.selected_instance_id =
+                    self.instances.instances.first().map(|item| item.id.clone());
+            }
+            let _ = save_instances(self.paths.instances_file(), &self.instances);
+            self.set_notice(NoticeKind::Info, "已移除实例记录，磁盘文件保持不变");
+        }
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous_root = self.settings.effective_minecraft_root(&self.paths);
+        let concurrency = match input_value(&self.inputs.concurrency, cx).parse::<usize>() {
+            Ok(value) if (1..=32).contains(&value) => value,
+            _ => {
+                self.set_notice(NoticeKind::Error, "下载并发必须是 1–32 的整数");
+                cx.notify();
+                return;
+            }
+        };
+        let root = match normalize_minecraft_root(&input_value(&self.inputs.minecraft_root, cx)) {
+            Ok(root) => root,
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, error);
+                cx.notify();
+                return;
+            }
+        };
+        let java_path = match resolve_java_path(
+            &input_value(&self.inputs.java_path, cx),
+            self.platform.java_executable_name(),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, error);
+                cx.notify();
+                return;
+            }
+        };
+        let client_id = input_value(&self.inputs.msa_client_id, cx);
+        self.settings.download_concurrency = concurrency;
+        self.settings.minecraft_root = Some(root.clone());
+        self.settings.default_java_path = java_path.clone();
+        self.settings.msa_client_id = (!client_id.is_empty()).then_some(client_id);
+        let needs_local_scan = previous_root != root
+            || self.settings.last_local_scan_root.as_deref() != Some(root.as_path());
+        let mut discovered = 0usize;
+        if needs_local_scan {
+            let (total, _) = merge_discovered_instances(&mut self.instances, &root, &self.settings);
+            discovered = total;
+            self.settings.last_local_scan_root = Some(root.clone());
+            if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
+                self.set_notice(NoticeKind::Error, format!("本机实例保存失败：{error}"));
+                cx.notify();
+                return;
+            }
+            if self.selected_instance_id.is_none() {
+                self.selected_instance_id = self
+                    .instances
+                    .instances
+                    .first()
+                    .map(|instance| instance.id.clone());
+            }
+        }
+        if let Err(error) = save_settings(self.paths.settings_file(), &self.settings) {
+            self.set_notice(NoticeKind::Error, format!("设置保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        self.inputs.minecraft_root.update(cx, |state, cx| {
+            state.set_value(root_text, window, cx);
+        });
+        let java_text = java_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.inputs.java_path.update(cx, |state, cx| {
+            state.set_value(java_text, window, cx);
+        });
+        match LauncherServices::new(self.paths.clone(), self.credentials.clone(), &self.settings) {
+            Ok(services) => {
+                self.services = services;
+                if needs_local_scan {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("设置已保存并应用；已识别 {discovered} 个本机实例"),
+                    );
+                } else {
+                    self.set_notice(NoticeKind::Success, "设置已保存并应用");
+                }
+            }
+            Err(error) => self.set_notice(NoticeKind::Error, format!("服务重建失败：{error}")),
+        }
+        cx.notify();
+    }
+
+    fn finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = match normalize_minecraft_root(&input_value(&self.inputs.minecraft_root, cx)) {
+            Ok(root) => root,
+            Err(error) => {
+                self.set_notice(NoticeKind::Error, error);
+                cx.notify();
+                return;
+            }
+        };
+        let mut updated = self.settings.clone();
+        updated.minecraft_root = Some(root.clone());
+        updated.onboarding_completed = true;
+        let mut updated_instances = self.instances.clone();
+        let (discovered, _) = merge_discovered_instances(&mut updated_instances, &root, &updated);
+        updated.last_local_scan_root = Some(root.clone());
+        if let Err(error) = save_instances(self.paths.instances_file(), &updated_instances) {
+            self.set_notice(NoticeKind::Error, format!("本机实例保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = save_settings(self.paths.settings_file(), &updated) {
+            self.set_notice(NoticeKind::Error, format!("首次设置保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        self.settings = updated;
+        self.instances = updated_instances;
+        if self.selected_instance_id.is_none() {
+            self.selected_instance_id = self
+                .instances
+                .instances
+                .first()
+                .map(|instance| instance.id.clone());
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        self.inputs.minecraft_root.update(cx, |state, cx| {
+            state.set_value(root_text, window, cx);
+        });
+        self.onboarding_open = false;
+        self.notice = if discovered > 0 {
+            Some(Notice {
+                kind: NoticeKind::Success,
+                text: format!("已识别 {discovered} 个本机 Minecraft 实例"),
+            })
+        } else {
+            None
+        };
+        cx.notify();
+    }
+
+    fn rescan_local_instances(&mut self, cx: &mut Context<Self>) {
+        let root = self.settings.effective_minecraft_root(&self.paths);
+        let (total, added) = merge_discovered_instances(&mut self.instances, &root, &self.settings);
+        self.settings.last_local_scan_root = Some(root);
+        if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
+            self.set_notice(NoticeKind::Error, format!("本机实例保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = save_settings(self.paths.settings_file(), &self.settings) {
+            self.set_notice(NoticeKind::Error, format!("扫描标记保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        if self.selected_instance_id.is_none() {
+            self.selected_instance_id = self
+                .instances
+                .instances
+                .first()
+                .map(|instance| instance.id.clone());
+        }
+        self.set_notice(
+            NoticeKind::Success,
+            format!("已识别 {total} 个本机实例，其中新增 {added} 个"),
+        );
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, theme: ThemePreference, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = theme;
+        let _ = save_settings(self.paths.settings_file(), &self.settings);
+        apply_theme(theme, Some(window), cx);
+        cx.notify();
+    }
+
+    fn toggle_download_pause(&mut self, cx: &mut Context<Self>) {
+        if self.download.cancelling {
+            return;
+        }
+        let Some(control) = &self.download.control else {
+            return;
+        };
+        if self.download.paused {
+            control.resume();
+            self.download.paused = false;
+            self.set_notice(NoticeKind::Info, "下载已继续");
+        } else {
+            control.pause();
+            self.download.paused = true;
+            self.set_notice(NoticeKind::Info, "下载已暂停，临时分片会保留");
+        }
+        cx.notify();
+    }
+
+    fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if self.download.cancelling {
+            return;
+        }
+        if let Some(control) = &self.download.control {
+            control.cancel();
+            self.download.cancelling = true;
+            self.download.paused = false;
+            self.set_notice(NoticeKind::Info, "正在取消下载，已下载分片会保留以便续传…");
+        }
+        cx.notify();
+    }
+
+    fn pick_minecraft_folder(&mut self, cx: &mut Context<Self>) {
+        let current = normalize_local_path_input(&input_value(&self.inputs.minecraft_root, cx));
+        let start = (!current.is_empty())
+            .then(|| PathBuf::from(current))
+            .filter(|path| path.is_dir());
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Some(path) =
+                launcher_platform::pick_directory("选择 Minecraft 文件夹", start.as_deref()).await
+            {
+                let _ = tx.send(UiEvent::MinecraftFolderPicked(path));
+            }
+        });
+        cx.notify();
+    }
+    fn merge_java_installations(&mut self, installations: Vec<JavaInstallation>) {
+        for mut installation in installations {
+            let normalized = normalize_local_path_input(&installation.path.to_string_lossy());
+            installation.path = PathBuf::from(normalized);
+            let key = java_path_key(&installation.path);
+            if let Some(existing) = self
+                .java_installations
+                .iter_mut()
+                .find(|candidate| java_path_key(&candidate.path) == key)
+            {
+                *existing = installation;
+            } else {
+                self.java_installations.push(installation);
+            }
+        }
+        self.java_installations.sort_by(|left, right| {
+            right
+                .major_version
+                .cmp(&left.major_version)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+    }
+
+    fn toggle_full_disk_java_scan(&mut self, cx: &mut Context<Self>) {
+        if self.java_disk_scan_running {
+            if let Some(cancel) = &self.java_disk_scan_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.set_notice(NoticeKind::Info, "正在停止全盘 Java 扫描…");
+            cx.notify();
+            return;
+        }
+        let roots = fixed_disk_roots();
+        if roots.is_empty() {
+            self.set_notice(NoticeKind::Error, "没有找到可扫描的本地固定磁盘");
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.java_disk_scan_running = true;
+        self.java_disk_scan_inspecting = false;
+        self.java_disk_scan_current = None;
+        self.java_disk_scan_directories = 0;
+        self.java_disk_scan_candidates = 0;
+        self.java_disk_scan_cancel = Some(cancel.clone());
+        self.set_notice(NoticeKind::Info, "开始全盘扫描 Java…");
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let scan_cancel = cancel.clone();
+            let progress_tx = tx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan_java_candidates(&roots, &scan_cancel, move |progress| {
+                    let _ = progress_tx.send(UiEvent::JavaDiskScanProgress(progress));
+                })
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = tx.send(UiEvent::JavaDiskScanFinished {
+                        installations: Vec::new(),
+                        scanned_directories: 0,
+                        cancelled: false,
+                        error: Some(error.to_string()),
+                    });
+                    return;
+                }
+            };
+            let scanned_directories = result.scanned_directories;
+            let candidate_count = result.candidates.len();
+            if result.cancelled {
+                let _ = tx.send(UiEvent::JavaDiskScanFinished {
+                    installations: Vec::new(),
+                    scanned_directories,
+                    cancelled: true,
+                    error: None,
+                });
+                return;
+            }
+
+            let mut installations = Vec::new();
+            let mut cancelled = false;
+            for candidate in result.candidates {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let _ = tx.send(UiEvent::JavaDiskScanProgress(JavaScanProgress {
+                    root: PathBuf::new(),
+                    current: candidate.clone(),
+                    scanned_directories,
+                    candidate_count,
+                }));
+                if let Some(installation) = inspect_java(candidate, JavaSource::DiskScan).await {
+                    installations.push(installation);
+                }
+            }
+            let _ = tx.send(UiEvent::JavaDiskScanFinished {
+                installations,
+                scanned_directories,
+                cancelled,
+                error: None,
+            });
+        });
+        cx.notify();
+    }
+
+    fn start_java_download(&mut self, major: u32, cx: &mut Context<Self>) {
+        if self.java_download.active {
+            self.set_notice(NoticeKind::Error, "已有 Java 下载任务正在进行");
+            cx.notify();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.java_download = JavaDownloadUi {
+            active: true,
+            major: Some(major),
+            source: None,
+            stage: "正在解析 Java 下载源…".into(),
+            downloaded: 0,
+            total: None,
+            recent: Vec::new(),
+            cancel: Some(cancel.clone()),
+        };
+        let downloader = JavaDownloader::new(self.services.network().clone());
+        let destination_root = self.paths.data_dir().join("java");
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let (download_tx, mut download_rx) = mpsc::unbounded_channel::<JavaDownloadEvent>();
+            let forward_tx = tx.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = download_rx.recv().await {
+                    let _ = forward_tx.send(UiEvent::JavaDownload(event));
+                }
+            });
+            let result = downloader
+                .download(major, &destination_root, cancel, download_tx)
+                .await
+                .map_err(|error| match error {
+                    CoreError::Cancelled => TaskError::Cancelled,
+                    other => TaskError::Message(other.to_string()),
+                });
+            forward.abort();
+            let _ = tx.send(UiEvent::JavaDownloadFinished { major, result });
+        });
+        cx.notify();
+    }
+
+    fn cancel_java_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.java_download.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.java_download.stage = "正在取消下载…".into();
+            self.set_notice(NoticeKind::Info, "正在取消 Java 下载…");
+        }
+        cx.notify();
+    }
+
+    fn apply_java_download_event(&mut self, event: JavaDownloadEvent) {
+        match event {
+            JavaDownloadEvent::Attempting { major, source } => {
+                self.java_download.major = Some(major);
+                self.java_download.source = Some(source);
+                self.java_download.stage = format!("正在连接 {}…", source.label());
+                self.java_download
+                    .recent
+                    .push(format!("尝试 {} 下载 Java {major}", source.label()));
+            }
+            JavaDownloadEvent::Fallback {
+                major,
+                from,
+                to,
+                reason,
+            } => {
+                self.java_download.major = Some(major);
+                self.java_download.source = Some(to);
+                self.java_download.stage =
+                    format!("{} 不可用，回退到 {}", from.label(), to.label());
+                let line = format!(
+                    "{} 不可用，回退到 {}：{}",
+                    from.label(),
+                    to.label(),
+                    truncate_chars(&reason, 180)
+                );
+                self.java_download.recent.push(line.clone());
+                self.set_notice(NoticeKind::Warning, format!("Java 下载源回退：{line}"));
+            }
+            JavaDownloadEvent::Progress {
+                major,
+                source,
+                downloaded,
+                total,
+            } => {
+                self.java_download.major = Some(major);
+                self.java_download.source = Some(source);
+                self.java_download.downloaded = downloaded;
+                self.java_download.total = total;
+                self.java_download.stage = format!("正在下载 Java {major}（{}）", source.label());
+            }
+            JavaDownloadEvent::Verifying { major, .. } => {
+                self.java_download.stage = format!("正在校验 Java {major} 下载文件…");
+            }
+            JavaDownloadEvent::Extracting { major, .. } => {
+                self.java_download.stage = format!("正在解压并准备 Java {major}…");
+            }
+        }
+        if self.java_download.recent.len() > 8 {
+            let remove = self.java_download.recent.len() - 8;
+            self.java_download.recent.drain(0..remove);
+        }
+    }
+
+    fn pick_java_file(&mut self, cx: &mut Context<Self>) {
+        let current = input_value(&self.inputs.java_path, cx);
+        let start = java_picker_start(&current, self.platform.java_executable_name());
+        let extensions: &'static [&'static str] = if self.platform.os == OsKind::Windows {
+            &["exe"]
+        } else {
+            &[]
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Some(path) =
+                launcher_platform::pick_file("选择 Java 可执行文件", start.as_deref(), extensions)
+                    .await
+            {
+                let _ = tx.send(UiEvent::JavaFilePicked(path));
+            }
+        });
+        cx.notify();
+    }
+
+    fn detect_java(&mut self, cx: &mut Context<Self>) {
+        if self.java_scan_running {
+            cx.notify();
+            return;
+        }
+        self.java_scan_running = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let installations = discover_java(None).await;
+            let _ = tx.send(UiEvent::JavaDiscovered(installations));
+        });
+        cx.notify();
+    }
+
+    fn refresh_selected_log(&mut self, cx: &mut Context<Self>) {
+        let Some(instance_id) = self.selected_instance_id.as_deref() else {
+            self.set_notice(NoticeKind::Info, "请先选择一个实例");
+            cx.notify();
+            return;
+        };
+        if let Some(view) = self.running.get(instance_id) {
+            match read_log_tail(&view.game.log_file, 24 * 1024) {
+                Ok(log) => {
+                    self.log_tail = log;
+                    self.set_notice(NoticeKind::Info, "日志已刷新");
+                }
+                Err(error) => self.set_notice(NoticeKind::Error, format!("日志读取失败：{error}")),
+            }
+        } else {
+            self.set_notice(NoticeKind::Info, "所选实例当前没有本次启动日志");
+        }
+        cx.notify();
+    }
+}
+
+impl LauncherApp {
+    fn card(cx: &Context<Self>) -> Div {
+        let border = cx.theme().border;
+        let popover = cx.theme().popover;
+
+        div()
+            .w_full()
+            .p_5()
+            .gap_4()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border)
+            .bg(popover)
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let sidebar_bg = cx.theme().sidebar;
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let active_account = self
+            .accounts
+            .active()
+            .map(|account| {
+                format!(
+                    "{} · {}",
+                    account.username,
+                    account_kind_label(account.kind)
+                )
+            })
+            .unwrap_or_else(|| "尚未登录".into());
+        let download_text = if self.download.active {
+            if self.download.paused {
+                "下载已暂停".to_owned()
+            } else {
+                format!(
+                    "下载中 {}/{}",
+                    self.download.progress.completed_files, self.download.progress.total_files
+                )
+            }
+        } else {
+            "没有进行中的任务".to_owned()
+        };
+
+        let item = |label: &'static str,
+                    icon: IconName,
+                    page: Page,
+                    current: Page,
+                    cx: &mut Context<Self>| {
+            SidebarMenuItem::new(label)
+                .icon(icon)
+                .active(current == page)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.page = page;
+                    this.notice = None;
+                    this.pending_account_removal = None;
+                    cx.notify();
+                }))
+        };
+
+        Sidebar::new("void-launcher-sidebar")
+            .collapsible(SidebarCollapsible::None)
+            .w(px(228.))
+            .h_full()
+            .bg(sidebar_bg)
+            .border_r_1()
+            .border_color(border)
+            .header(
+                SidebarHeader::new().child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .size_9()
+                                .rounded(px(10.))
+                                .bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_bold()
+                                .child("V"),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(div().font_bold().child("Void Launcher"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child("Minecraft · Rust"),
+                                ),
+                        ),
+                ),
+            )
+            .child(
+                SidebarGroup::new("导航").child(SidebarMenu::new().children([
+                    item("主页", IconName::LayoutDashboard, Page::Home, self.page, cx),
+                    item("实例", IconName::Folder, Page::Instances, self.page, cx),
+                    item("版本安装", IconName::Inbox, Page::Versions, self.page, cx),
+                    item("账户", IconName::CircleUser, Page::Accounts, self.page, cx),
+                    item("设置", IconName::Settings, Page::Settings, self.page, cx),
+                ])),
+            )
+            .footer(
+                SidebarFooter::new().child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted_fg).child("当前账户"))
+                        .child(div().text_sm().font_bold().child(active_account))
+                        .child(div().text_xs().text_color(muted_fg).child(download_text)),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let title = self.page.title();
+        let platform_text = format!(
+            "{:?} · {:?} · {}",
+            self.platform.os,
+            self.platform.arch,
+            format_bytes(self.platform.total_memory_bytes)
+        );
+        h_flex()
+            .h(px(64.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .px_6()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_lg().font_bold().child(title))
+                    .child(div().text_xs().text_color(muted_fg).child(platform_text)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("header-refresh-versions")
+                            .secondary()
+                            .label(if self.versions_loading {
+                                "刷新中…"
+                            } else {
+                                "刷新版本"
+                            })
+                            .disabled(self.versions_loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
+                    )
+                    .when(self.page != Page::Settings, |row| {
+                        row.child(
+                            Button::new("header-open-settings")
+                                .ghost()
+                                .label("设置")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = Page::Settings;
+                                    this.notice = None;
+                                    this.pending_account_removal = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let notice = self.notice.as_ref()?;
+        let color = match notice.kind {
+            NoticeKind::Info => cx.theme().primary,
+            NoticeKind::Success => cx.theme().success,
+            NoticeKind::Warning => cx.theme().warning,
+            NoticeKind::Error => cx.theme().danger,
+        };
+        Some(
+            div()
+                .mx_6()
+                .mt_4()
+                .px_4()
+                .py_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color)
+                .bg(cx.theme().popover)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().size_2().rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(notice.text.clone()),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_download_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.download.active {
+            return None;
+        }
+        let muted_fg = cx.theme().muted_foreground;
+        let track = cx.theme().border;
+        let primary = cx.theme().primary;
+        let progress = self.download.progress;
+        let fraction = if progress.bytes_total == 0 {
+            0.0
+        } else {
+            (progress.bytes_downloaded as f32 / progress.bytes_total as f32).clamp(0.0, 1.0)
+        };
+        let visual_fraction = if progress.bytes_downloaded > 0 {
+            fraction.max(0.004)
+        } else {
+            0.0
+        };
+        let percentage = fraction * 100.0;
+        let has_progress = progress.total_files > 0;
+        let title = if self.download.cancelling {
+            "正在取消下载任务…"
+        } else if self.download.paused {
+            "下载任务（已暂停）"
+        } else if !has_progress {
+            "准备安装…"
+        } else {
+            "下载任务"
+        };
+        let subtitle = if has_progress {
+            format!(
+                "{} / {} 个文件 · {} / {} · {:.1}% · {}",
+                progress.completed_files,
+                progress.total_files,
+                format_bytes(progress.bytes_downloaded),
+                format_bytes(progress.bytes_total),
+                percentage,
+                format_speed(progress.speed_bps)
+            )
+        } else if self.download.cancelling {
+            "正在终止元数据与准备工作…".into()
+        } else if self.download.paused {
+            "准备阶段已暂停，点击继续后恢复。".into()
+        } else {
+            "正在解析版本、Java Runtime 与下载清单…".into()
+        };
+
+        let mut card =
+            Self::card(cx)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(div().font_bold().child(title))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("download-toggle")
+                                        .secondary()
+                                        .label(if self.download.paused {
+                                            "继续"
+                                        } else {
+                                            "暂停"
+                                        })
+                                        .disabled(self.download.cancelling)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_download_pause(cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("download-cancel")
+                                        .danger()
+                                        .label(if self.download.cancelling {
+                                            "取消中…"
+                                        } else {
+                                            "取消"
+                                        })
+                                        .disabled(self.download.cancelling)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.cancel_download(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_sm().text_color(muted_fg).child(subtitle))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(10.))
+                                .rounded_full()
+                                .bg(track)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(relative(visual_fraction))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(primary),
+                                ),
+                        ),
+                );
+        if !self.download.recent.is_empty() {
+            card = card.child(
+                v_flex().gap_2().children(
+                    self.download
+                        .recent
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .rev()
+                        .map(|line| div().text_xs().text_color(muted_fg).child(line.clone())),
+                ),
+            );
+        }
+        Some(card.into_any_element())
+    }
+
+    fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        match self.page {
+            Page::Home => self.render_home(cx),
+            Page::Instances => self.render_instances(cx),
+            Page::Versions => self.render_versions(cx),
+            Page::Accounts => self.render_accounts(cx),
+            Page::Settings => self.render_settings(cx),
+        }
+    }
+
+    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let _popover = cx.theme().popover;
+
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let _warning = cx.theme().warning;
+        let selected_id = self.selected_instance_id.clone();
+        let selected = selected_id
+            .as_deref()
+            .and_then(|id| self.instances.get(id))
+            .cloned();
+        let active_account = self.accounts.active().cloned();
+        let running = selected_id
+            .as_deref()
+            .and_then(|id| self.running.get(id))
+            .map(|view| view.status.clone());
+        let selected_running = running == Some(GameStatus::Running);
+        let has_account = active_account.is_some();
+        let has_instance = selected.is_some();
+        let primary_label = if !has_account {
+            "添加账户"
+        } else if !has_instance {
+            "创建实例"
+        } else if selected_running {
+            "启动中…"
+        } else {
+            "启动游戏"
+        };
+
+        let hero = Self::card(cx)
+            .child(div().text_2xl().font_bold().child("准备启动"))
+            .child(
+                div().text_sm().text_color(muted_fg).child(
+                    selected
+                        .as_ref()
+                        .map(|instance| {
+                            format!(
+                                "{} · Minecraft {} · {}",
+                                instance.name,
+                                instance.version_id,
+                                instance.loader.as_deref().unwrap_or("已安装")
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            if active_account.is_none() {
+                                "先添加账户，再创建并安装一个 Minecraft 版本。".into()
+                            } else {
+                                "还没有选择实例，请创建或安装一个版本。".into()
+                            }
+                        }),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().px_3().py_2().rounded(px(8.)).bg(muted).child(format!(
+                            "账户：{}",
+                            active_account
+                                .as_ref()
+                                .map(|account| format!(
+                                    "{}（{}）",
+                                    account.username,
+                                    account_kind_label(account.kind)
+                                ))
+                                .unwrap_or_else(|| "未登录".into())
+                        )))
+                    .when_some(selected.as_ref(), |row, instance| {
+                        row.child(div().px_3().py_2().rounded(px(8.)).bg(muted).child(format!(
+                            "{}：{} · {}",
+                            if instance.source == InstanceSource::Local {
+                                "本机实例"
+                            } else {
+                                "目录模式"
+                            },
+                            match (instance.source, instance.mode) {
+                                (InstanceSource::Local, GameDirectoryMode::Isolated) => "实例隔离",
+                                (InstanceSource::Local, GameDirectoryMode::Shared) =>
+                                    "共享 .minecraft",
+                                (InstanceSource::Managed, GameDirectoryMode::Isolated) =>
+                                    "实例隔离",
+                                (InstanceSource::Managed, GameDirectoryMode::Shared) =>
+                                    "共享 .minecraft",
+                            },
+                            shorten_path(&instance.game_dir)
+                        )))
+                    })
+                    .when_some(running.clone(), |row, status| {
+                        let (text, color) = match status {
+                            GameStatus::Running => ("运行中", success),
+                            GameStatus::Exited { success: true, .. } => ("已正常退出", muted_fg),
+                            GameStatus::Exited { success: false, .. } => ("异常退出", danger),
+                            GameStatus::Failed(_) => ("启动失败", danger),
+                        };
+                        row.child(status_badge(text, color))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .pt_1()
+                    .flex_wrap()
+                    .child(
+                        Button::new("home-primary")
+                            .primary()
+                            .label(primary_label)
+                            .disabled(has_account && has_instance && selected_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.accounts.active().is_none() {
+                                    this.page = Page::Accounts;
+                                    this.notice = None;
+                                    this.pending_account_removal = None;
+                                    cx.notify();
+                                } else if let Some(id) = this.selected_instance_id.clone() {
+                                    this.launch_instance(&id, cx);
+                                } else {
+                                    this.page = Page::Instances;
+                                    this.notice = None;
+                                    this.pending_account_removal = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("home-stop")
+                            .danger()
+                            .label("停止游戏")
+                            .disabled(!selected_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(id) = this.selected_instance_id.clone() {
+                                    this.stop_instance(&id, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("home-refresh-log")
+                            .secondary()
+                            .label("刷新日志")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_selected_log(cx))),
+                    ),
+            );
+
+        let mut content = v_flex().w_full().gap_4().child(hero);
+
+        if let Some(download_card) = self.render_download_card(cx) {
+            content = content.child(download_card);
+        }
+
+        let log_card = Self::card(cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_bold().child("最近启动日志"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("仅展示当前启动的最后一段输出"),
+                    ),
+            )
+            .child(if self.log_tail.is_empty() {
+                div()
+                    .text_sm()
+                    .text_color(muted_fg)
+                    .child("启动游戏后会在这里显示内容，同时写入实例 logs 目录。")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("home-log-scroll")
+                    .w_full()
+                    .h(px(260.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(muted)
+                    .p_3()
+                    .font_family("Consolas")
+                    .text_xs()
+                    .child(self.log_tail.clone())
+                    .into_any_element()
+            });
+        content = content.child(log_card);
+
+        v_flex()
+            .id("home-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .child(content)
+            .into_any_element()
+    }
+}
+
+impl LauncherApp {
+    fn render_instances(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let popover = cx.theme().popover;
+        let _muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let root = self.settings.effective_minecraft_root(&self.paths);
+        let local_count = self
+            .instances
+            .instances
+            .iter()
+            .filter(|instance| instance.source == InstanceSource::Local)
+            .count();
+        let local_card = Self::card(cx).child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .child(div().font_bold().child("本机已有实例"))
+                        .child(div().text_xs().text_color(muted_fg).child(format!(
+                            "扫描 {} 下的 versions 目录，已识别 {} 个本机版本",
+                            shorten_path(&root),
+                            local_count
+                        ))),
+                )
+                .child(
+                    Button::new("instances-rescan-local")
+                        .secondary()
+                        .label("重新扫描本机实例")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rescan_local_instances(cx);
+                        })),
+                ),
+        );
+
+        let form = Self::card(cx)
+            .child(div().text_lg().font_bold().child("创建并安装实例"))
+            .child(div().text_sm().text_color(muted_fg).child(
+                "版本元数据只从 Mojang 官方读取；可选 BMCLAPI 仅重写带可信校验和的下载文件。",
+            ))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .items_end()
+                    .child(labeled_input("实例名称", &self.inputs.instance_name, 200.))
+                    .child(labeled_input(
+                        "Minecraft 版本 ID",
+                        &self.inputs.version_id,
+                        190.,
+                    ))
+                    .child(labeled_input("最大内存 (MiB)", &self.inputs.memory, 150.))
+                    .child(labeled_input("附加 JVM 参数", &self.inputs.jvm_args, 280.))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("instance-isolated")
+                                    .label("实例隔离（推荐）")
+                                    .checked(self.instance_isolated)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.instance_isolated = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("instance-create-install")
+                                    .primary()
+                                    .label("创建并安装")
+                                    .disabled(self.download.active)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.create_and_install(cx)),
+                                    ),
+                            ),
+                    ),
+            );
+
+        let download_card = self.render_download_card(cx);
+        let mut page = v_flex().w_full().gap_4();
+        if let Some(download_card) = download_card {
+            page = page.child(download_card);
+        }
+        page = page.child(local_card).child(form);
+
+        if self.versions_loaded {
+            let latest: Vec<VersionSummary> = self
+                .versions
+                .iter()
+                .filter(|version| version.version_type == "release")
+                .take(8)
+                .cloned()
+                .collect();
+            let choices = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .children(latest.into_iter().map(|version| {
+                    let id = version.id.clone();
+                    let label = version.id.clone();
+                    Button::new(format!("instance-pick-{label}"))
+                        .secondary()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let value = id.clone();
+                            this.inputs.version_id.update(cx, |state, cx| {
+                                state.set_value(value, window, cx);
+                            });
+                            this.set_notice(NoticeKind::Info, format!("已填入版本 {}", id));
+                            cx.notify();
+                        }))
+                }));
+            page = page.child(
+                Self::card(cx)
+                    .child(div().font_bold().child("最近正式版"))
+                    .child(choices),
+            );
+        }
+
+        if self.instances.instances.is_empty() {
+            page = page.child(
+                Self::card(cx)
+                    .child(div().font_bold().child("还没有实例"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
+                    )),
+            );
+        }
+
+        let instances = self.instances.instances.clone();
+        for instance in instances {
+            let _id = instance.id.clone();
+            let is_local = instance.source == InstanceSource::Local;
+            let selected = self.selected_instance_id.as_deref() == Some(instance.id.as_str());
+            let status = self
+                .running
+                .get(&instance.id)
+                .map(|view| view.status.clone());
+            let is_running = status == Some(GameStatus::Running);
+            let remove_id = instance.id.clone();
+            let select_id = instance.id.clone();
+            let install_id = instance.id.clone();
+            let launch_id = instance.id.clone();
+            let stop_id = instance.id.clone();
+            let memory_text = format!(
+                "{} / {} MiB",
+                instance
+                    .min_memory_mb
+                    .unwrap_or(self.settings.default_min_memory_mb),
+                instance
+                    .max_memory_mb
+                    .unwrap_or(self.settings.default_max_memory_mb)
+            );
+
+            let row =
+                div()
+                    .w_full()
+                    .p_4()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if selected { primary } else { border })
+                    .bg(popover)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_start()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(div().font_bold().child(instance.name.clone()))
+                                            .when(selected, |row| {
+                                                row.child(status_badge("当前", primary))
+                                            })
+                                            .when(is_local, |row| {
+                                                row.child(status_badge("本机", success))
+                                            })
+                                            .when_some(status.clone(), |row, status| {
+                                                let (text, color) = match status {
+                                                    GameStatus::Running => ("运行中", success),
+                                                    GameStatus::Exited {
+                                                        success: true, ..
+                                                    } => ("已退出", muted_fg),
+                                                    GameStatus::Exited {
+                                                        success: false, ..
+                                                    } => ("异常退出", danger),
+                                                    GameStatus::Failed(_) => ("失败", danger),
+                                                };
+                                                row.child(status_badge(text, color))
+                                            }),
+                                    )
+                                    .child(div().text_sm().child(format!(
+                                        "Minecraft {} · {} · {} · 内存 {}",
+                                        instance.version_id,
+                                        instance.loader.as_deref().unwrap_or("Minecraft"),
+                                        match (is_local, instance.mode) {
+                                            (true, GameDirectoryMode::Isolated) => "本机实例隔离",
+                                            (true, GameDirectoryMode::Shared) => "共享 .minecraft",
+                                            (false, GameDirectoryMode::Isolated) =>
+                                                "实例隔离 + 全局缓存",
+                                            (false, GameDirectoryMode::Shared) => "共享 .minecraft",
+                                        },
+                                        memory_text
+                                    )))
+                                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                                        "游戏目录：{}",
+                                        instance.game_dir.display()
+                                    ))),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .child(
+                                        Button::new(format!("instance-select-{select_id}"))
+                                            .secondary()
+                                            .label("选择")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_instance(&select_id, cx);
+                                            })),
+                                    )
+                                    .when(!is_local, |buttons| {
+                                        buttons.child(
+                                            Button::new(format!("instance-install-{install_id}"))
+                                                .secondary()
+                                                .label("安装 / 修复")
+                                                .disabled(self.download.active)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.install_existing(&install_id, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(format!("instance-launch-{launch_id}"))
+                                            .primary()
+                                            .label(if is_running { "运行中" } else { "启动" })
+                                            .disabled(is_running)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.launch_instance(&launch_id, cx);
+                                            })),
+                                    )
+                                    .when(is_running, |buttons| {
+                                        buttons.child(
+                                            Button::new(format!("instance-stop-{stop_id}"))
+                                                .danger()
+                                                .label("停止")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.stop_instance(&stop_id, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(format!("instance-remove-{remove_id}"))
+                                            .ghost()
+                                            .label("移除记录")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_instance_record(&remove_id, cx);
+                                            })),
+                                    ),
+                            ),
+                    );
+            page = page.child(row);
+        }
+
+        v_flex()
+            .id("instances-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .child(page)
+            .into_any_element()
+    }
+
+    fn render_versions(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let border = cx.theme().border;
+        let query = input_value(&self.inputs.version_search, cx);
+        let query_lower = query.to_lowercase();
+        let query_active = !query_lower.is_empty();
+        let matches_filter = |version: &VersionSummary| {
+            (version.version_type == "release"
+                || (self.show_snapshots && version.version_type == "snapshot"))
+                && (!query_active || version.id.to_lowercase().contains(&query_lower))
+        };
+        let matching_count = self
+            .versions
+            .iter()
+            .filter(|version| matches_filter(version))
+            .count();
+        let filtered: Vec<VersionSummary> = self
+            .versions
+            .iter()
+            .filter(|version| matches_filter(version))
+            .take(120)
+            .cloned()
+            .collect();
+        let scope_label = if query_active {
+            format!("搜索“{}”", truncate_chars(&query, 24))
+        } else if self.show_snapshots {
+            "正式版与快照版".into()
+        } else {
+            "仅正式版".into()
+        };
+        let summary = if self.versions_loaded {
+            if matching_count > filtered.len() {
+                format!(
+                    "Mojang 官方清单 · {scope_label} · 共 {matching_count} 项，显示前 {} 项",
+                    filtered.len()
+                )
+            } else {
+                format!("Mojang 官方清单 · {scope_label} · {matching_count} 项")
+            }
+        } else {
+            "从 Mojang 官方清单读取版本；成功后缓存到本地".into()
+        };
+
+        let header = Self::card(cx).child(
+            h_flex()
+                .justify_between()
+                .items_end()
+                .gap_4()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_lg().font_bold().child("Minecraft 版本"))
+                        .child(div().text_sm().text_color(muted_fg).child(summary)),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_end()
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .w(px(250.))
+                                .gap_1()
+                                .child(div().text_xs().child("筛选版本"))
+                                .child(
+                                    Input::new(&self.inputs.version_search)
+                                        .aria_label("搜索版本")
+                                        .cleanable(true)
+                                        .disabled(!self.versions_loaded),
+                                ),
+                        )
+                        .child(
+                            h_flex().h(px(32.)).items_center().child(
+                                Checkbox::new("show-snapshots")
+                                    .label("显示快照版")
+                                    .checked(self.show_snapshots)
+                                    .disabled(!self.versions_loaded)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.show_snapshots = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                ),
+        );
+
+        let mut page = v_flex().w_full().gap_4().child(header);
+        if !self.versions_loaded {
+            page = page.child(
+                Self::card(cx)
+                    .child(div().font_bold().child("尚未载入版本列表"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "点击右上角“刷新版本”从 Mojang 获取清单；成功后缓存到本地，断网时继续使用缓存。",
+                    ))
+                    .child(
+                        h_flex().child(
+                            Button::new("versions-inline-refresh")
+                                .primary()
+                                .label("载入版本列表")
+                                .disabled(self.versions_loading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_versions(cx);
+                                })),
+                        ),
+                    ),
+            );
+        } else if filtered.is_empty() {
+            let empty_message = if query_active {
+                format!(
+                    "没有匹配“{}”的版本；请调整关键词或筛选条件。",
+                    truncate_chars(&query, 32)
+                )
+            } else {
+                "当前筛选条件下没有版本。".into()
+            };
+            page = page.child(
+                Self::card(cx).child(div().text_sm().text_color(muted_fg).child(empty_message)),
+            );
+        } else {
+            let rows = filtered.into_iter().map(|version| {
+                let id = version.id.clone();
+                let button_id = id.clone();
+                let badge_color = if version.version_type == "release" {
+                    primary
+                } else {
+                    muted_fg
+                };
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(muted)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(div().font_bold().child(version.id.clone()))
+                            .child(status_badge(
+                                if version.version_type == "release" {
+                                    "正式版"
+                                } else {
+                                    "快照"
+                                },
+                                badge_color,
+                            ))
+                            .child(
+                                div().text_xs().text_color(muted_fg).child(
+                                    version.release_time.chars().take(10).collect::<String>(),
+                                ),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("version-use-{button_id}"))
+                            .secondary()
+                            .label("用于安装")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let value = id.clone();
+                                this.inputs.version_id.update(cx, |state, cx| {
+                                    state.set_value(value, window, cx);
+                                });
+                                this.instance_isolated = true;
+                                this.page = Page::Instances;
+                                this.set_notice(
+                                    NoticeKind::Info,
+                                    format!("已选择 Minecraft {}，请设置实例名称和内存后安装", id),
+                                );
+                                cx.notify();
+                            })),
+                    )
+            });
+            page = page.child(v_flex().w_full().gap_2().children(rows));
+        }
+
+        v_flex()
+            .id("versions-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .child(page)
+            .into_any_element()
+    }
+}
+
+impl LauncherApp {
+    fn render_accounts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+
+        let mut page = v_flex().w_full().gap_4().child(
+            div().text_sm().text_color(muted_fg).child(
+                "支持 Microsoft 正版、离线账户和 Yggdrasil / authlib-injector。令牌只写入系统凭据库；不可用时仅保留当前会话。",
+            ),
+        );
+
+        if self.accounts.accounts.is_empty() {
+            page = page.child(
+                Self::card(cx).child(
+                    div()
+                        .text_sm()
+                        .text_color(muted_fg)
+                        .child("还没有账户，请在下方添加。"),
+                ),
+            );
+        } else {
+            let active_id = self.accounts.active_account_id.clone();
+            let pending_removal = self.pending_account_removal.clone();
+            let rows = self.accounts.accounts.clone().into_iter().map(|account| {
+                let activate_id = account.id.clone();
+                let activate_button_id = account.id.clone();
+                let remove_id = account.id.clone();
+                let remove_button_id = account.id.clone();
+                let is_active = active_id.as_deref() == Some(account.id.as_str());
+                let confirming_removal = pending_removal.as_deref() == Some(account.id.as_str());
+                let kind_color = match account.kind {
+                    AccountKind::Microsoft => primary,
+                    AccountKind::Offline => muted_fg,
+                    AccountKind::Yggdrasil => success,
+                };
+                let remove_button = Button::new(format!("account-remove-{remove_button_id}"))
+                    .label(if confirming_removal {
+                        "确认移除"
+                    } else {
+                        "移除"
+                    });
+                let remove_button = if confirming_removal {
+                    remove_button.danger()
+                } else {
+                    remove_button.ghost()
+                };
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if is_active { primary } else { border })
+                    .bg(muted)
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().font_bold().child(account.username.clone()))
+                                    .child(status_badge(
+                                        account_kind_label(account.kind),
+                                        kind_color,
+                                    ))
+                                    .when(is_active, |row| {
+                                        row.child(status_badge("当前账户", primary))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(muted_fg).child(format!(
+                                "UUID {} · {}",
+                                account.uuid,
+                                account.server_url.as_deref().unwrap_or("本地 / Microsoft")
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new(format!("account-activate-{activate_button_id}"))
+                                    .secondary()
+                                    .label(if is_active { "当前" } else { "设为当前" })
+                                    .disabled(is_active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.activate_account(&activate_id, cx);
+                                    })),
+                            )
+                            .child(remove_button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_account(&remove_id, cx);
+                            }))),
+                    )
+            });
+            page = page.child(v_flex().w_full().gap_3().children(rows));
+        }
+
+        let offline = Self::card(cx)
+            .child(div().font_bold().child("离线账户"))
+            .child(div().text_sm().text_color(muted_fg).child(
+                "离线 UUID 使用 Java 的 OfflinePlayer 算法生成；适合本地测试，不提供正版所有权验证。",
+            ))
+            .child(
+                h_flex().gap_3().items_end().flex_wrap()
+                    .child(labeled_input("玩家名", &self.inputs.offline_name, 240.))
+                    .child(
+                        Button::new("account-add-offline")
+                            .primary()
+                            .label("添加离线账户")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_offline_account(cx))),
+                    ),
+            );
+
+        let yggdrasil = Self::card(cx)
+            .child(div().font_bold().child("Yggdrasil / authlib-injector"))
+            .child(div().text_sm().text_color(muted_fg).child(
+                "输入认证服务器地址；如果只填站点根地址，启动器会尝试读取 X-Authlib-Injector-API-Location 或使用 /api/yggdrasil。",
+            ))
+            .child(
+                v_flex().gap_3()
+                    .child(labeled_input("服务器地址", &self.inputs.ygg_server, 460.))
+                    .child(
+                        h_flex().gap_3().flex_wrap()
+                            .child(labeled_input("登录名（通常为邮箱）", &self.inputs.ygg_username, 250.))
+                            .child(labeled_password_input("密码", &self.inputs.ygg_password, 250.))
+                            .child(
+                                Button::new("account-login-yggdrasil")
+                                    .primary()
+                                    .label("登录 Yggdrasil")
+                                    .on_click(cx.listener(|this, _, _, cx| this.start_yggdrasil_login(cx))),
+                            ),
+                    ),
+            );
+
+        let has_client_id = self
+            .settings
+            .msa_client_id
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let microsoft = Self::card(cx)
+            .child(div().font_bold().child("Microsoft 正版账户"))
+            .child(div().text_sm().text_color(muted_fg).child(
+                "使用系统浏览器 + OAuth 2.0 Authorization Code + PKCE；启动器不接触 Microsoft 密码。",
+            ))
+            .when(!has_client_id, |card| {
+                card.child(
+                    div()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(warning)
+                        .px_3()
+                        .py_2()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_bold()
+                                        .child("尚未配置 Azure 应用客户端 ID"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child("请在设置页填写并保存后再登录。"),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                h_flex().gap_2()
+                    .child(
+                        Button::new("account-login-microsoft")
+                            .primary()
+                            .label("打开浏览器登录 Microsoft")
+                            .disabled(!has_client_id)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_microsoft_login(cx))),
+                    )
+                    .child(
+                        Button::new("account-go-settings")
+                            .secondary()
+                            .label("前往设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Settings;
+                                this.notice = None;
+                    this.pending_account_removal = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        page = page.child(offline).child(yggdrasil).child(microsoft);
+
+        v_flex()
+            .id("accounts-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .child(page)
+            .into_any_element()
+    }
+
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted;
+        let minecraft_root_hint = render_minecraft_root_hint(
+            &input_value(&self.inputs.minecraft_root, cx),
+            muted_fg,
+            success,
+            danger,
+        );
+        let java_input = input_value(&self.inputs.java_path, cx);
+        let java_hint = render_java_path_hint(
+            &java_input,
+            self.platform.java_executable_name(),
+            muted_fg,
+            success,
+            danger,
+        );
+        let has_java_input = !normalize_local_path_input(&java_input).is_empty();
+        let java_installations = self.java_installations.clone();
+        let java_scan_running = self.java_scan_running;
+        let java_scan_completed = self.java_scan_completed;
+        let mut detected_java = v_flex().gap_2();
+        if java_scan_running {
+            detected_java = detected_java.child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("正在检测本机 Java…"),
+            );
+        } else if !java_installations.is_empty() {
+            detected_java = detected_java.child(
+                div()
+                    .text_sm()
+                    .font_bold()
+                    .child(format!("检测到 {} 个本机 Java", java_installations.len())),
+            );
+            for (index, installation) in java_installations.iter().take(12).cloned().enumerate() {
+                let path_text = installation.path.to_string_lossy().into_owned();
+                let fill_path = path_text.clone();
+                let version = installation
+                    .major_version
+                    .map(|major| format!("Java {major}"))
+                    .unwrap_or_else(|| "Java（版本未知）".into());
+                let vendor = installation.vendor.unwrap_or_else(|| "未知发行版".into());
+                detected_java = detected_java.child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(muted)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().font_bold().child(version))
+                                        .child(div().text_xs().text_color(muted_fg).child(vendor)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .min_w_0()
+                                        .child(path_text),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("settings-use-java-{index}"))
+                                .secondary()
+                                .label("填入")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let value = fill_path.clone();
+                                    this.inputs.java_path.update(cx, |state, cx| {
+                                        state.set_value(value, window, cx);
+                                    });
+                                    this.set_notice(
+                                        NoticeKind::Info,
+                                        "已填入 Java 路径，点击“保存并应用”生效",
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        } else if java_scan_completed {
+            detected_java = detected_java.child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("未自动检测到系统 Java，可手动选择 java.exe 或填写 Java 主目录。"),
+            );
+        } else {
+            detected_java = detected_java.child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("启动器会自动检测系统 Java，也可以手动指定路径。"),
+            );
+        }
+        let detected_java = detected_java.into_any_element();
+        let java_disk_scan_running = self.java_disk_scan_running;
+        let java_disk_scan_inspecting = self.java_disk_scan_inspecting;
+        let java_disk_scan_current = self.java_disk_scan_current.clone();
+        let java_disk_scan_directories = self.java_disk_scan_directories;
+        let java_disk_scan_candidates = self.java_disk_scan_candidates;
+        let full_disk_progress = java_disk_scan_running.then(|| {
+            let current = java_disk_scan_current
+                .as_ref()
+                .map(|path| shorten_path(path))
+                .unwrap_or_default();
+            let text = if java_disk_scan_inspecting {
+                format!(
+                    "正在验证候选 Java：{current} · 已检查 {java_disk_scan_directories} 个目录 · 候选 {java_disk_scan_candidates} 个"
+                )
+            } else {
+                format!(
+                    "正在全盘扫描：已检查 {java_disk_scan_directories} 个目录 · 候选 {java_disk_scan_candidates} 个 · {current}"
+                )
+            };
+            div()
+                .text_xs()
+                .text_color(primary)
+                .child(text)
+                .into_any_element()
+        });
+        let java_disk_button = if java_disk_scan_running {
+            Button::new("settings-scan-java-disks")
+                .danger()
+                .label("停止全盘扫描")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_full_disk_java_scan(cx);
+                }))
+        } else {
+            Button::new("settings-scan-java-disks")
+                .secondary()
+                .label("全盘扫描 Java")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_full_disk_java_scan(cx);
+                }))
+        };
+
+        let java_download_active = self.java_download.active;
+        let mut java_download_buttons = h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(div().text_sm().font_bold().child("下载 Java："));
+        for major in [8u32, 17, 21, 25] {
+            java_download_buttons = java_download_buttons.child(
+                Button::new(format!("settings-download-java-{major}"))
+                    .secondary()
+                    .label(format!("Java {major}"))
+                    .disabled(java_download_active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_java_download(major, cx);
+                    })),
+            );
+        }
+        let java_download_panel = (self.java_download.active
+            || !self.java_download.recent.is_empty())
+        .then(|| {
+            let active = self.java_download.active;
+            let major = self.java_download.major.unwrap_or_default();
+            let title = if active {
+                format!("正在下载 Java {major}")
+            } else {
+                "Java 下载记录".into()
+            };
+            let source = self
+                .java_download
+                .source
+                .map(|source| format!(" · {}", source.label()))
+                .unwrap_or_default();
+            let mut subtitle = format!("{}{source}", self.java_download.stage);
+            if active && self.java_download.downloaded > 0 {
+                subtitle.push_str(&format!(
+                    " · {}",
+                    format_bytes(self.java_download.downloaded)
+                ));
+                if let Some(total) = self.java_download.total.filter(|total| *total > 0) {
+                    subtitle.push_str(&format!(" / {}", format_bytes(total)));
+                }
+            }
+            let fraction = self
+                .java_download
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| (self.java_download.downloaded as f32 / total as f32).clamp(0.0, 1.0));
+            let mut panel = v_flex()
+                .w_full()
+                .gap_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(muted)
+                .px_3()
+                .py_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .child(div().font_bold().child(title))
+                                .child(div().text_xs().text_color(muted_fg).child(subtitle)),
+                        )
+                        .when(active, |row| {
+                            row.child(
+                                Button::new("settings-cancel-java-download")
+                                    .danger()
+                                    .label("取消下载")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_java_download(cx);
+                                    })),
+                            )
+                        }),
+                );
+            if active {
+                if let Some(fraction) = fraction {
+                    panel = panel.child(
+                        div()
+                            .w_full()
+                            .h(px(10.))
+                            .rounded_full()
+                            .bg(border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(relative(fraction))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(primary),
+                            ),
+                    );
+                }
+            }
+            if !self.java_download.recent.is_empty() {
+                panel = panel.child(
+                    v_flex().gap_1().children(
+                        self.java_download
+                            .recent
+                            .iter()
+                            .rev()
+                            .take(4)
+                            .rev()
+                            .map(|line| div().text_xs().text_color(muted_fg).child(line.clone())),
+                    ),
+                );
+            }
+            panel.into_any_element()
+        });
+
+        let theme_buttons = h_flex()
+            .gap_2()
+            .child({
+                let button = Button::new("theme-system").label("跟随系统");
+                let button = if self.settings.theme == ThemePreference::System {
+                    button.primary()
+                } else {
+                    button.secondary()
+                };
+                button.on_click(cx.listener(|this, _, window, cx| {
+                    this.set_theme(ThemePreference::System, window, cx);
+                }))
+            })
+            .child({
+                let button = Button::new("theme-light").label("亮色");
+                let button = if self.settings.theme == ThemePreference::Light {
+                    button.primary()
+                } else {
+                    button.secondary()
+                };
+                button.on_click(cx.listener(|this, _, window, cx| {
+                    this.set_theme(ThemePreference::Light, window, cx);
+                }))
+            })
+            .child({
+                let button = Button::new("theme-dark").label("暗色");
+                let button = if self.settings.theme == ThemePreference::Dark {
+                    button.primary()
+                } else {
+                    button.secondary()
+                };
+                button.on_click(cx.listener(|this, _, window, cx| {
+                    this.set_theme(ThemePreference::Dark, window, cx);
+                }))
+            });
+
+        let settings_card = Self::card(cx)
+            .child(div().text_lg().font_bold().child("启动器设置"))
+            .child(
+                h_flex().gap_3().items_end().flex_wrap()
+                    .child(labeled_input("全局连接数（1–32）", &self.inputs.concurrency, 190.))
+                    .child(
+                        Checkbox::new("settings-bmclapi")
+                            .label("启用 BMCLAPI 文件镜像")
+                            .checked(self.settings.use_bmclapi)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.use_bmclapi = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted_fg).child(
+                "镜像只用于具有可信校验和的文件；失败切回官方源时会显式告警。认证与修改类请求永不经过镜像。",
+            ))
+            .child(
+                v_flex().gap_2()
+                    .child(div().text_sm().font_bold().child("主题"))
+                    .child(theme_buttons),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .flex_wrap()
+                            .child(labeled_input(
+                                "Minecraft 位置",
+                                &self.inputs.minecraft_root,
+                                430.,
+                            ))
+                            .child(
+                                Button::new("settings-browse-root")
+                                    .secondary()
+                                    .label("选择文件夹…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_minecraft_folder(cx);
+                                    })),
+                            ),
+                    )
+                    .child(minecraft_root_hint)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("仅影响之后创建的实例；已有实例目录不会移动。"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().font_bold().child("Java 运行环境"))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .flex_wrap()
+                            .child(labeled_input(
+                                "Java 可执行文件或主目录",
+                                &self.inputs.java_path,
+                                430.,
+                            ))
+                            .child(
+                                Button::new("settings-browse-java")
+                                    .secondary()
+                                    .label("选择 Java…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_java_file(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-detect-java")
+                                    .secondary()
+                                    .label(if java_scan_running {
+                                        "检测中…"
+                                    } else {
+                                        "检测本机 Java"
+                                    })
+                                    .disabled(java_scan_running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.detect_java(cx);
+                                    })),
+                            )
+                            .child(java_disk_button)
+                            .when(has_java_input, |row| {
+                                row.child(
+                                    Button::new("settings-clear-java")
+                                        .ghost()
+                                        .label("清空")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.inputs.java_path.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                            });
+                                            this.notice = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(java_hint)
+                    .when_some(full_disk_progress, |column, progress| column.child(progress))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("settings-save-java")
+                                    .secondary()
+                                    .label("保存 Java 设置")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("会同时保存其他设置"),
+                            ),
+                    )
+                    .child(java_download_buttons)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试；不可用时会显式提示回退。"),
+                    )
+                    .when_some(java_download_panel, |column, panel| column.child(panel))
+                    .child(detected_java)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("留空时按版本要求使用 Mojang Runtime 或自动发现系统 Java；Java 17 缺失时回退 Java 21，本机实例同样使用此设置。"),
+                    ),
+            )
+            .child(
+                labeled_input(
+                    "Microsoft OAuth 客户端 ID（Azure 应用注册）",
+                    &self.inputs.msa_client_id,
+                    520.,
+                ),
+            )
+            .child(
+                h_flex().child(
+                    Button::new("settings-save")
+                        .primary()
+                        .label("保存并应用")
+                        .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
+                ),
+            );
+
+        let info_card = Self::card(cx)
+            .child(div().font_bold().child("运行信息"))
+            .child(v_flex().gap_3().children([
+                info_row(
+                    "配置目录",
+                    self.paths.config_dir().display().to_string(),
+                    border,
+                    muted,
+                ),
+                info_row(
+                    "数据目录",
+                    self.paths.data_dir().display().to_string(),
+                    border,
+                    muted,
+                ),
+                info_row(
+                    "缓存目录",
+                    self.paths.cache_dir().display().to_string(),
+                    border,
+                    muted,
+                ),
+                info_row(
+                    "平台",
+                    format!(
+                        "{:?} · {:?} · {} 内存",
+                        self.platform.os,
+                        self.platform.arch,
+                        format_bytes(self.platform.total_memory_bytes)
+                    ),
+                    border,
+                    muted,
+                ),
+                info_row(
+                    "下载默认值",
+                    "8 连接 · 16 MiB 起分片 · 8 MiB/片 · 单文件最多 4 片".into(),
+                    border,
+                    muted,
+                ),
+            ]))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("本地日志不会记录访问令牌；遥测默认关闭。当前版本不包含启动器自更新。"),
+            );
+
+        v_flex()
+            .id("settings-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .child(settings_card)
+                    .child(info_card),
+            )
+            .into_any_element()
+    }
+}
+
+impl LauncherApp {
+    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let background = cx.theme().background;
+        let foreground = cx.theme().foreground;
+        let notice = self.render_notice(cx);
+        let sidebar = self.render_sidebar(cx);
+        let header = self.render_header(cx);
+        let page = self.render_page(cx);
+        h_flex()
+            .size_full()
+            .bg(background)
+            .text_color(foreground)
+            .child(sidebar)
+            .child(
+                v_flex()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .child(header)
+                    .when_some(notice, |column, notice| column.child(notice))
+                    .child(div().flex_1().min_h_0().child(page)),
+            )
+            .into_any_element()
+    }
+
+    fn render_onboarding(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let background = cx.theme().background;
+        let foreground = cx.theme().foreground;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let primary_foreground = cx.theme().primary_foreground;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let minecraft_root_hint = render_minecraft_root_hint(
+            &input_value(&self.inputs.minecraft_root, cx),
+            muted_fg,
+            success,
+            danger,
+        );
+        let default_root = self
+            .paths
+            .default_game_root()
+            .to_string_lossy()
+            .into_owned();
+
+        let mut card = Self::card(cx)
+            .max_w(px(720.))
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .h(px(48.))
+                            .rounded(px(14.))
+                            .bg(primary)
+                            .text_color(primary_foreground)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xl()
+                            .font_bold()
+                            .child("V"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_bold()
+                                    .child("欢迎使用 Void Launcher"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child("先设置 Minecraft 文件位置，只需这一步即可开始。"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted_fg)
+                    .child(
+                        "共享 .minecraft 模式会直接使用此目录；实例隔离模式会在其下创建 instances/<实例 ID>。已有文件不会被移动。",
+                    ),
+            )
+            .child(labeled_input(
+                "Minecraft 位置",
+                &self.inputs.minecraft_root,
+                620.,
+            ))
+            .child(minecraft_root_hint);
+
+        if let Some(notice) = &self.notice {
+            if notice.kind == NoticeKind::Error {
+                card = card.child(
+                    div()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(danger)
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(foreground)
+                        .child(notice.text.clone()),
+                );
+            }
+        }
+
+        let card = card.child(
+            h_flex()
+                .gap_3()
+                .pt_2()
+                .flex_wrap()
+                .child(
+                    Button::new("onboarding-default-root")
+                        .secondary()
+                        .label("使用默认位置")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let value = default_root.clone();
+                            this.inputs.minecraft_root.update(cx, |state, cx| {
+                                state.set_value(value, window, cx);
+                            });
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("onboarding-browse-root")
+                        .secondary()
+                        .label("选择文件夹…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_minecraft_folder(cx);
+                        })),
+                )
+                .child(
+                    Button::new("onboarding-complete")
+                        .primary()
+                        .label("完成并进入启动器")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.finish_onboarding(window, cx)),
+                        ),
+                ),
+        );
+
+        v_flex()
+            .size_full()
+            .bg(background)
+            .text_color(foreground)
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(card)
+            .into_any_element()
+    }
+}
+
+impl Render for LauncherApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.pending_minecraft_root.take() {
+            let value = path.to_string_lossy().into_owned();
+            self.inputs.minecraft_root.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+            });
+        }
+        if let Some(path) = self.pending_java_path.take() {
+            let value = path.to_string_lossy().into_owned();
+            self.inputs.java_path.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+            });
+        }
+        if self.onboarding_open {
+            self.render_onboarding(cx)
+        } else {
+            self.render_main(cx)
+        }
+    }
+}
+
+fn labeled_input(label: &'static str, input: &Entity<InputState>, width: f32) -> AnyElement {
+    v_flex()
+        .w(px(width))
+        .gap_1()
+        .child(div().text_xs().child(label))
+        .child(Input::new(input).aria_label(label))
+        .into_any_element()
+}
+
+fn labeled_password_input(
+    label: &'static str,
+    input: &Entity<InputState>,
+    width: f32,
+) -> AnyElement {
+    v_flex()
+        .w(px(width))
+        .gap_1()
+        .child(div().text_xs().child(label))
+        .child(Input::new(input).aria_label(label).mask_toggle())
+        .into_any_element()
+}
+
+fn status_badge(label: impl Into<SharedString>, color: Hsla) -> AnyElement {
+    div()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(color)
+        .text_color(color)
+        .text_xs()
+        .child(label.into())
+        .into_any_element()
+}
+
+fn info_row(label: &'static str, value: String, border: Hsla, background: Hsla) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .child(div().w(px(96.)).flex_shrink_0().font_bold().child(label))
+        .child(div().text_xs().min_w_0().child(value))
+        .into_any_element()
+}
+
+fn account_kind_label(kind: AccountKind) -> &'static str {
+    match kind {
+        AccountKind::Microsoft => "Microsoft 正版",
+        AccountKind::Offline => "离线账户",
+        AccountKind::Yggdrasil => "Yggdrasil",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_speed(bytes_per_second: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_second))
+}
+
+fn merge_discovered_instances(
+    instances: &mut InstancesFile,
+    root: &Path,
+    settings: &launcher_core::LauncherSettings,
+) -> (usize, usize) {
+    let discovered = discover_local_versions(root);
+    let total = discovered.len();
+    let mut added = 0usize;
+    let now = Utc::now();
+
+    for local in discovered {
+        let LocalVersion {
+            record_id,
+            version_id,
+            directory,
+            loader,
+            isolated,
+            ..
+        } = local;
+        let mode = if isolated {
+            GameDirectoryMode::Isolated
+        } else {
+            GameDirectoryMode::Shared
+        };
+        let game_dir = if isolated {
+            directory
+        } else {
+            root.to_path_buf()
+        };
+        let loader = Some(loader.label().to_owned());
+
+        if let Some(existing) = instances
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == record_id)
+        {
+            existing.version_id = version_id;
+            existing.mode = mode;
+            existing.game_dir = game_dir;
+            existing.content_root = root.to_path_buf();
+            existing.source = InstanceSource::Local;
+            existing.loader = loader;
+            continue;
+        }
+
+        added += 1;
+        instances.instances.push(InstanceRecord {
+            id: record_id,
+            name: version_id.clone(),
+            version_id,
+            mode,
+            game_dir,
+            content_root: root.to_path_buf(),
+            java_path: None,
+            min_memory_mb: Some(settings.default_min_memory_mb),
+            max_memory_mb: Some(settings.default_max_memory_mb),
+            jvm_args: Vec::new(),
+            created_at: now,
+            last_played_at: None,
+            source: InstanceSource::Local,
+            loader,
+        });
+    }
+
+    (total, added)
+}
+
+fn java_path_key(path: &Path) -> String {
+    let normalized = normalize_local_path_input(&path.to_string_lossy());
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn resolve_java_path(
+    raw: &str,
+    executable_name: &str,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let absolute = std::path::absolute(Path::new(&normalized))
+        .map_err(|error| format!("无法解析 Java 路径：{error}"))?;
+    if absolute.is_file() {
+        return Ok(Some(absolute));
+    }
+    if absolute.is_dir() {
+        let nested = absolute.join("bin").join(executable_name);
+        if nested.is_file() {
+            return Ok(Some(nested));
+        }
+        let direct = absolute.join(executable_name);
+        if direct.is_file() {
+            return Ok(Some(direct));
+        }
+        return Err(format!(
+            "目录中未找到 Java 可执行文件：{}",
+            nested.display()
+        ));
+    }
+    Err(format!("Java 路径不存在：{}", absolute.display()))
+}
+
+fn java_picker_start(raw: &str, executable_name: &str) -> Option<PathBuf> {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Ok(Some(path)) = resolve_java_path(&normalized, executable_name) {
+        return path.parent().map(Path::to_path_buf);
+    }
+    let path = std::path::absolute(Path::new(&normalized)).ok()?;
+    if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+    }
+}
+
+fn render_java_path_hint(
+    raw: &str,
+    executable_name: &str,
+    muted: Hsla,
+    success: Hsla,
+    danger: Hsla,
+) -> AnyElement {
+    let (text, color) = match resolve_java_path(raw, executable_name) {
+        Ok(Some(path)) => (format!("已指定 Java：{}", shorten_path(&path)), success),
+        Ok(None) => (
+            "留空时将按版本要求自动发现 Java 或使用 Mojang Runtime。".into(),
+            muted,
+        ),
+        Err(error) => (error, danger),
+    };
+    div()
+        .text_xs()
+        .text_color(color)
+        .child(text)
+        .into_any_element()
+}
+
+fn normalize_minecraft_root(raw: &str) -> std::result::Result<PathBuf, String> {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return Err("Minecraft 位置不能为空。".into());
+    }
+    let path = PathBuf::from(normalized);
+    let absolute =
+        std::path::absolute(&path).map_err(|error| format!("无法解析 Minecraft 位置：{error}"))?;
+    std::fs::create_dir_all(&absolute)
+        .map_err(|error| format!("无法创建目录 {}：{error}", absolute.display()))?;
+    if !absolute.is_dir() {
+        return Err(format!("{} 不是目录。", absolute.display()));
+    }
+    Ok(absolute)
+}
+
+#[derive(Debug, Clone)]
+enum MinecraftRootPreview {
+    Empty,
+    MinecraftDirectory(PathBuf),
+    Directory(PathBuf),
+    Missing(PathBuf),
+    Invalid(String),
+}
+
+fn inspect_minecraft_root(raw: &str) -> MinecraftRootPreview {
+    let normalized = normalize_local_path_input(raw);
+    if normalized.is_empty() {
+        return MinecraftRootPreview::Empty;
+    }
+    let absolute = match std::path::absolute(Path::new(&normalized)) {
+        Ok(path) => path,
+        Err(error) => return MinecraftRootPreview::Invalid(error.to_string()),
+    };
+    if !absolute.is_dir() {
+        return MinecraftRootPreview::Missing(absolute);
+    }
+    const MARKERS: [&str; 3] = ["versions", "libraries", "assets"];
+    if MARKERS.iter().any(|name| absolute.join(name).is_dir()) {
+        MinecraftRootPreview::MinecraftDirectory(absolute)
+    } else {
+        MinecraftRootPreview::Directory(absolute)
+    }
+}
+
+fn render_minecraft_root_hint(raw: &str, muted: Hsla, success: Hsla, danger: Hsla) -> AnyElement {
+    let (text, color) = match inspect_minecraft_root(raw) {
+        MinecraftRootPreview::Empty => (
+            "支持 D:/Ali/.minecraft 或 D:\\Ali\\.minecraft 格式，也可点击“选择文件夹…”。"
+                .to_owned(),
+            muted,
+        ),
+        MinecraftRootPreview::MinecraftDirectory(path) => (
+            format!("已识别本机 Minecraft 目录：{}", shorten_path(&path)),
+            success,
+        ),
+        MinecraftRootPreview::Directory(path) if path.join(".minecraft").is_dir() => (
+            format!(
+                "已识别本机目录：{}（直接使用当前目录，不会自动追加 .minecraft）",
+                shorten_path(&path)
+            ),
+            success,
+        ),
+        MinecraftRootPreview::Directory(path) => {
+            (format!("已识别本机目录：{}", shorten_path(&path)), success)
+        }
+        MinecraftRootPreview::Missing(path) => (
+            format!("目录尚不存在，保存时将创建：{}", shorten_path(&path)),
+            muted,
+        ),
+        MinecraftRootPreview::Invalid(error) => (format!("无法识别该路径：{error}"), danger),
+    };
+    div()
+        .text_xs()
+        .text_color(color)
+        .child(text)
+        .into_any_element()
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let mut output: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    output.push('…');
+    output
+}
+
+fn shorten_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 42 {
+        return text;
+    }
+    let head: String = chars.iter().take(18).collect();
+    let tail: String = chars.iter().skip(chars.len() - 23).collect();
+    format!("{head}…{tail}")
+}
