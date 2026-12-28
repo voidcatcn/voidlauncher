@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/launcher-core",
+    "crates/launcher-platform",
+    "crates/launcher-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+directories = "6.0"
+fs4 = "1.1"
+futures-util = "0.3"
+keyring = "3.6"
+md5 = "0.7"
+open = "5.4"
+process-wrap = { version = "11.1", features = ["tokio1", "job-object", "process-group", "kill-on-drop"] }
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+url = "2.5"
+which = "8.0"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+launcher-core = { path = "crates/launcher-core" }
+launcher-platform = { path = "crates/launcher-platform" }
+gpui-kit = "1.1.0"
