@@ -1040,7 +1040,7 @@ impl LauncherApp {
         div()
             .w_full()
             .p_5()
-            .gap_3()
+            .gap_4()
             .rounded(px(12.))
             .border_1()
             .border_color(border)
@@ -1348,7 +1348,7 @@ impl LauncherApp {
                 );
         if !self.download.recent.is_empty() {
             card = card.child(
-                v_flex().gap_1().children(
+                v_flex().gap_2().children(
                     self.download
                         .recent
                         .iter()
@@ -1460,7 +1460,8 @@ impl LauncherApp {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_3()
+                    .pt_1()
                     .flex_wrap()
                     .child(
                         Button::new("home-primary")
@@ -2096,7 +2097,7 @@ impl LauncherApp {
                             }))),
                     )
             });
-            page = page.child(v_flex().w_full().gap_2().children(rows));
+            page = page.child(v_flex().w_full().gap_3().children(rows));
         }
 
         let offline = Self::card(cx)
@@ -2288,7 +2289,7 @@ impl LauncherApp {
 
         let info_card = Self::card(cx)
             .child(div().font_bold().child("运行信息"))
-            .child(v_flex().gap_2().children([
+            .child(v_flex().gap_3().children([
                 info_row(
                     "配置目录",
                     self.paths.config_dir().display().to_string(),
@@ -2465,10 +2466,10 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 fn shorten_path(path: &Path) -> String {
     let text = path.display().to_string();
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= 58 {
+    if chars.len() <= 42 {
         return text;
     }
-    let head: String = chars.iter().take(26).collect();
-    let tail: String = chars.iter().skip(chars.len() - 28).collect();
+    let head: String = chars.iter().take(18).collect();
+    let tail: String = chars.iter().skip(chars.len() - 23).collect();
     format!("{head}…{tail}")
 }
