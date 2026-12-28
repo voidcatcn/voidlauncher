@@ -1,0 +1,89 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+adaptive
+
+## Users
+
+主要用户是希望在桌面环境中直接控制版本、账户、下载内容和游戏目录的 Minecraft Java Edition 玩家。他们使用 Windows、macOS 或 Linux，并希望可靠地安装和启动原版游戏，而不是把控制权完全交给一体化启动器。
+
+## Product Purpose
+
+Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraft Java Edition 原版正式版和快照版。成功意味着用户能够安装并启动受支持的版本，清楚看到下载、校验和安装状态，并在失败、重启或网络异常后恢复，而不是面对不可解释的黑盒结果。
+
+## Positioning
+
+- 自研 Minecraft 启动内核，而不是封装现成启动器框架。
+- 下载过程透明、可验证：官方元数据、强制哈希校验、可信镜像回退、续传与可诊断错误。
+- 通过独立平台操作层提供 Windows、macOS、Linux 一致的桌面体验。
+- 账户、Java、版本解析、内容源与启动钩子通过编译期边界扩展，不提前引入动态插件系统。
+- 本地优先、凭据安全，首版默认无遥测。
+
+## Operating Context
+
+- 产品形态是 Windows、macOS、Linux 桌面应用。`PRODUCT.md` 的 schema 没有独立 desktop 枚举，因此平台值记录为 `adaptive`，不表示移动端产品。
+- 主要界面语言为简体中文，使用中性、简洁、专业的技术语气。
+- 用户可选择“实例隔离 + 全局内容缓存”或共享 `.minecraft` 目录两种游戏目录模式。
+- 账户体系同时支持 Microsoft 正版、用户可见离线账户和 Yggdrasil / authlib-injector。
+- Microsoft 登录由系统浏览器完成；Azure 公共客户端 ID 由部署者或用户提供，启动器不内置第三方客户端 ID。
+- 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
+- 实例可由用户手动安装、修复和启动；不同游戏目录可并行运行，同一共享目录同一时间只允许一个运行进程。
+
+## Capabilities and Constraints
+
+已确认能力：
+
+- 支持正式版与快照版的原版安装与启动。
+- 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
+- 支持 SHA-1 强制校验、`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和镜像回退。
+- 支持 Mojang 托管 Java Runtime、系统 Java 发现和用户手动指定 Java。
+- 令牌写入系统凭据库；凭据库不可用时只保留当前会话，不写明文。
+- 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
+- 支持实例隔离、共享 `.minecraft`、多实例进程监督和日志捕获。
+- 日志和错误信息必须对访问令牌脱敏。
+
+首版明确边界：
+
+- Forge、NeoForge、Fabric、Quilt 等加载器不在首版范围内。
+- `old_beta` 与 `old_alpha` 旧版本不在首版范围内。
+- 首版不包含启动器自更新、新闻流、遥测、模组管理或整合包管理。
+- 不提供动态插件 ABI；扩展点保持为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
+- 非 HTTPS 地址只允许本机回环开发用途。
+- 真实正版账户端到端启动仍依赖部署者配置 Azure Client ID 和用户提供真实账户。
+
+## Brand Commitments
+
+- 产品名称保持为 **Void Launcher**。
+- 产品界面使用中性、简洁、专业的中文技术语气。
+- 助手的猫娘人格与称呼规则不进入产品界面、文案或品牌表达。
+- 当前没有既有品牌视觉资产、用户案例、宣传文案或第三方背书，不得虚构。
+
+## Evidence on Hand
+
+- `README.md`：产品能力、构建方式、Microsoft 客户端 ID 前置条件与首版边界。
+- `docs/architecture.md`：已锁定的架构、安全边界、下载策略和工作区结构。
+- `crates/launcher-core`：自研元数据、下载、安装、认证、启动、存储与扩展 trait 实现。
+- `crates/launcher-platform`：跨平台目录、凭据库、锁、进程树、Java 探测和系统信息边界。
+- `crates/launcher-app`：GPUI + gpui-kit 桌面界面与线程间事件桥。
+- 自动化测试与本地 Mock HTTP 夹具覆盖下载分片、Range 降级、续传、重试、暂停取消、校验失败、Microsoft 刷新链、Yggdrasil、安装计划、Java Runtime、natives 与启动参数。
+- `crates/launcher-core/tests/live_metadata.rs` 是手工执行的官方元数据联网冒烟测试。
+- 当前没有用户研究、客户案例、公开基准、外部评测或品牌素材；这些内容不得在后续工作中编造。
+
+## Product Principles
+
+1. 可靠性先于功能数量：先保证下载、校验、安装和启动闭环正确，再扩展加载器或模组能力。
+2. 透明与可验证：用户应能理解当前状态，失败信息应说明问题与恢复方式，内容必须经过可信校验。
+3. 用户保留控制权：目录模式、账户类型、Java 路径、内存与 JVM 参数由用户明确选择。
+4. 本地优先与凭据安全：默认不收集遥测，敏感令牌只进入系统凭据库或会话内存。
+5. 在稳定边界上扩展：共享不可变内容、隔离可变状态，通过编译期接口扩展，不提前建设动态插件平台。
+
+## Accessibility & Inclusion
+
+- 键盘可操作，控件具备可访问名称，颜色对比度基线为 WCAG AA。
+- 支持亮色、暗色与跟随系统主题。
+- 最小支持窗口为 900×620，内容区域可滚动，窄窗口下表单允许换行。
+- 首版界面语言为简体中文，并为后续本地化保留文案 key 结构。
+- 尚未建立正式的外部无障碍认证或用户测试证据；后续如需要，应单独验证并记录。
