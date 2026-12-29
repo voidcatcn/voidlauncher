@@ -2513,38 +2513,12 @@ impl LauncherApp {
                     this.launch_instance(&id, cx);
                 }
             }));
-        let launch_control = div()
-            .relative()
-            .w(px(224.))
-            .h(px(56.))
-            .when(can_launch, |control| {
-                control.child(
-                    div()
-                        .absolute()
-                        .top(px(-6.))
-                        .left(px(-6.))
-                        .w(px(236.))
-                        .h(px(68.))
-                        .rounded(px(34.))
-                        .bg(primary)
-                        .with_animation(
-                            "home-launch-halo",
-                            Animation::new(Duration::from_millis(1800))
-                                .repeat()
-                                .with_easing(|delta| (delta * std::f32::consts::PI).sin())
-                                .with_max_fps(30.),
-                            |this, delta| this.opacity(delta * 0.18),
-                        ),
-                )
-            })
-            .child(launch_button);
-
         let controls = v_flex()
             .relative()
             .items_center()
             .gap(px(44.))
             .child(instance_button)
-            .child(launch_control)
+            .child(launch_button)
             .with_animation(
                 "home-controls-enter",
                 Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
