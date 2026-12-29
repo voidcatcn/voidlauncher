@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::*;
 use gpui_kit::component::{
     ActiveTheme, Disableable, IconName, Theme, ThemeMode,
@@ -105,47 +106,39 @@ trait AppButtonSize {
     fn compact_action(self) -> Self;
     fn inline_action(self) -> Self;
     fn inline_toolbar_action(self) -> Self;
-    fn choice_action(self) -> Self;
-    fn choice_wide_action(self) -> Self;
 }
 
 impl AppButtonSize for Button {
     fn header_action(self) -> Self {
-        self.h(px(34.)).w(px(104.))
+        self.h(px(36.)).w(px(112.))
     }
 
     fn toolbar_action(self) -> Self {
-        self.h(px(36.)).w(px(128.))
+        self.h(px(38.)).w(px(136.))
     }
 
     fn form_action(self) -> Self {
-        self.h(px(36.)).w(px(148.))
+        self.h(px(38.)).w(px(160.))
     }
 
     fn wide_action(self) -> Self {
-        self.h(px(36.)).w(px(200.))
+        self.h(px(38.)).w(px(220.))
     }
 
     fn compact_action(self) -> Self {
-        self.h(px(32.)).w(px(104.))
+        self.h(px(34.)).w(px(112.))
     }
 
     fn inline_action(self) -> Self {
-        self.h(px(32.)).w(px(76.))
+        self.h(px(34.)).w(px(84.))
     }
 
     fn inline_toolbar_action(self) -> Self {
-        self.h(px(36.)).w(px(76.))
-    }
-
-    fn choice_action(self) -> Self {
-        self.h(px(34.)).w(px(88.))
-    }
-
-    fn choice_wide_action(self) -> Self {
-        self.h(px(34.)).w(px(112.))
+        self.h(px(38.)).w(px(84.))
     }
 }
+
+const JAVA_DOWNLOAD_MAJORS: [u32; 4] = [8, 17, 21, 25];
 
 #[derive(Default)]
 struct JavaDownloadUi {
@@ -254,6 +247,7 @@ pub struct LauncherApp {
     java_disk_scan_candidates: usize,
     java_disk_scan_cancel: Option<Arc<AtomicBool>>,
     java_download: JavaDownloadUi,
+    java_download_major: u32,
     log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
@@ -436,6 +430,7 @@ impl LauncherApp {
             java_disk_scan_candidates: 0,
             java_disk_scan_cancel: None,
             java_download: JavaDownloadUi::default(),
+            java_download_major: 21,
             log_tail: String::new(),
             event_tx,
             _event_task: event_task,
@@ -714,9 +709,10 @@ impl LauncherApp {
             DownloadEvent::Overall(progress) => {
                 self.download.progress = progress;
                 let now = Instant::now();
-                let should_notify = self.download.last_progress_notify.map_or(true, |last| {
-                    now.duration_since(last) >= Duration::from_millis(100)
-                });
+                let should_notify = self
+                    .download
+                    .last_progress_notify
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100));
                 if should_notify {
                     self.download.last_progress_notify = Some(now);
                 }
@@ -756,6 +752,189 @@ fn password_input(
     state
 }
 
+fn brand_color(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+fn apply_light_brand_palette(theme: &mut Theme) {
+    theme.background = brand_color(0xF2F6F5);
+    theme.foreground = brand_color(0x111A18);
+    theme.popover = brand_color(0xFFFFFF);
+    theme.popover_foreground = theme.foreground;
+    theme.muted = brand_color(0xE9F0EE);
+    theme.muted_foreground = brand_color(0x5C6D68);
+    theme.border = brand_color(0xD4DFDB);
+    theme.input = brand_color(0xE5EEEA);
+    theme.ring = brand_color(0x139B8E);
+    theme.selection = brand_color(0xB7E2DA);
+    theme.progress_bar = brand_color(0x0D7C72);
+
+    theme.primary = brand_color(0x0D7C72);
+    theme.primary_hover = brand_color(0x0B6B62);
+    theme.primary_active = brand_color(0x095A53);
+    theme.primary_foreground = brand_color(0xFFFFFF);
+    theme.button_primary = theme.primary;
+    theme.button_primary_hover = theme.primary_hover;
+    theme.button_primary_active = theme.primary_active;
+    theme.button_primary_foreground = theme.primary_foreground;
+
+    theme.secondary = brand_color(0xE4EEEB);
+    theme.secondary_hover = brand_color(0xD7E7E2);
+    theme.secondary_active = brand_color(0xC7DDD6);
+    theme.secondary_foreground = brand_color(0x16231F);
+    theme.button = theme.secondary;
+    theme.button_hover = theme.secondary_hover;
+    theme.button_active = theme.secondary_active;
+    theme.button_foreground = theme.secondary_foreground;
+    theme.button_secondary = theme.secondary;
+    theme.button_secondary_hover = theme.secondary_hover;
+    theme.button_secondary_active = theme.secondary_active;
+    theme.button_secondary_foreground = theme.secondary_foreground;
+
+    theme.accent = brand_color(0xD3ECE6);
+    theme.accent_foreground = brand_color(0x0A3C37);
+    theme.list_hover = brand_color(0xE6F2EF);
+    theme.list_active = brand_color(0xD9EEE9);
+
+    theme.sidebar = brand_color(0x11201D);
+    theme.sidebar_foreground = brand_color(0xE3EFEB);
+    theme.sidebar_border = brand_color(0x223530);
+    theme.sidebar_accent = brand_color(0x173D36);
+    theme.sidebar_accent_foreground = brand_color(0xF0FCF9);
+    theme.sidebar_primary = brand_color(0x17A394);
+    theme.sidebar_primary_foreground = brand_color(0x061310);
+
+    theme.success = brand_color(0x14865B);
+    theme.success_hover = brand_color(0x11744E);
+    theme.success_active = brand_color(0x0D6141);
+    theme.success_foreground = theme.primary_foreground;
+    theme.button_success = theme.success;
+    theme.button_success_hover = theme.success_hover;
+    theme.button_success_active = theme.success_active;
+    theme.button_success_foreground = theme.success_foreground;
+
+    theme.danger = brand_color(0xC74747);
+    theme.danger_hover = brand_color(0xB13A3A);
+    theme.danger_active = brand_color(0x962F2F);
+    theme.danger_foreground = theme.primary_foreground;
+    theme.button_danger = theme.danger;
+    theme.button_danger_hover = theme.danger_hover;
+    theme.button_danger_active = theme.danger_active;
+    theme.button_danger_foreground = theme.danger_foreground;
+
+    theme.warning = brand_color(0x9A640E);
+    theme.warning_foreground = theme.primary_foreground;
+    theme.scrollbar = theme.background;
+    theme.scrollbar_thumb = brand_color(0xB8C9C4);
+    theme.scrollbar_thumb_hover = brand_color(0x9BB2AC);
+    theme.switch = theme.primary;
+    theme.switch_thumb = theme.popover;
+}
+
+fn apply_dark_brand_palette(theme: &mut Theme) {
+    theme.background = brand_color(0x0A1110);
+    theme.foreground = brand_color(0xEFF6F3);
+    theme.popover = brand_color(0x111B19);
+    theme.popover_foreground = theme.foreground;
+    theme.muted = brand_color(0x16231F);
+    theme.muted_foreground = brand_color(0x90A7A1);
+    theme.border = brand_color(0x253A34);
+    theme.input = brand_color(0x1C2D28);
+    theme.ring = brand_color(0x37D4C0);
+    theme.selection = brand_color(0x1F5B52);
+    theme.progress_bar = brand_color(0x27B7A7);
+
+    theme.primary = brand_color(0x27B7A7);
+    theme.primary_hover = brand_color(0x31C9B8);
+    theme.primary_active = brand_color(0x1F9F91);
+    theme.primary_foreground = brand_color(0x051310);
+    theme.button_primary = theme.primary;
+    theme.button_primary_hover = theme.primary_hover;
+    theme.button_primary_active = theme.primary_active;
+    theme.button_primary_foreground = theme.primary_foreground;
+
+    theme.secondary = brand_color(0x182923);
+    theme.secondary_hover = brand_color(0x21372F);
+    theme.secondary_active = brand_color(0x29453C);
+    theme.secondary_foreground = brand_color(0xE3F0EC);
+    theme.button = theme.secondary;
+    theme.button_hover = theme.secondary_hover;
+    theme.button_active = theme.secondary_active;
+    theme.button_foreground = theme.secondary_foreground;
+    theme.button_secondary = theme.secondary;
+    theme.button_secondary_hover = theme.secondary_hover;
+    theme.button_secondary_active = theme.secondary_active;
+    theme.button_secondary_foreground = theme.secondary_foreground;
+
+    theme.accent = brand_color(0x173E37);
+    theme.accent_foreground = brand_color(0xBDF8EF);
+    theme.list_hover = brand_color(0x1C2C27);
+    theme.list_active = brand_color(0x16372F);
+
+    theme.sidebar = brand_color(0x07100E);
+    theme.sidebar_foreground = brand_color(0xE0EDE9);
+    theme.sidebar_border = brand_color(0x1D2E29);
+    theme.sidebar_accent = brand_color(0x153A33);
+    theme.sidebar_accent_foreground = brand_color(0xECFBF7);
+    theme.sidebar_primary = brand_color(0x27B7A7);
+    theme.sidebar_primary_foreground = brand_color(0x051310);
+
+    theme.success = brand_color(0x3BC48A);
+    theme.success_hover = brand_color(0x48D29A);
+    theme.success_active = brand_color(0x2FAA76);
+    theme.success_foreground = brand_color(0x04140D);
+    theme.button_success = theme.success;
+    theme.button_success_hover = theme.success_hover;
+    theme.button_success_active = theme.success_active;
+    theme.button_success_foreground = theme.success_foreground;
+
+    theme.danger = brand_color(0xF06B6B);
+    theme.danger_hover = brand_color(0xF37E7E);
+    theme.danger_active = brand_color(0xD95A5A);
+    theme.danger_foreground = brand_color(0x1B0606);
+    theme.button_danger = brand_color(0xC94C4C);
+    theme.button_danger_hover = brand_color(0xD95A5A);
+    theme.button_danger_active = brand_color(0xB63F3F);
+    theme.button_danger_foreground = brand_color(0xFFFFFF);
+
+    theme.warning = brand_color(0xE9B55E);
+    theme.warning_foreground = brand_color(0x1D1303);
+    theme.scrollbar = theme.background;
+    theme.scrollbar_thumb = brand_color(0x314E45);
+    theme.scrollbar_thumb_hover = brand_color(0x42665B);
+    theme.switch = theme.primary;
+    theme.switch_thumb = brand_color(0xEAF5F1);
+}
+
+fn apply_brand_accent_aliases(theme: &mut Theme) {
+    theme.link = theme.primary;
+    theme.link_hover = theme.primary_hover;
+    theme.link_active = theme.primary_active;
+    theme.info = theme.primary;
+    theme.info_hover = theme.primary_hover;
+    theme.info_active = theme.primary_active;
+    theme.info_foreground = theme.primary_foreground;
+    theme.button_info = theme.primary;
+    theme.button_info_hover = theme.primary_hover;
+    theme.button_info_active = theme.primary_active;
+    theme.button_info_foreground = theme.primary_foreground;
+    theme.list_active_border = theme.primary;
+    theme.slider_bar = theme.primary;
+    theme.slider_thumb = theme.primary_foreground;
+}
+
+fn apply_brand_palette(theme: &mut Theme) {
+    if theme.is_dark() {
+        apply_dark_brand_palette(theme);
+    } else {
+        apply_light_brand_palette(theme);
+    }
+    apply_brand_accent_aliases(theme);
+    theme.radius = px(10.);
+    theme.radius_lg = px(16.);
+    theme.font_size = px(15.);
+}
+
 fn apply_theme(theme: ThemePreference, window: Option<&mut Window>, cx: &mut Context<LauncherApp>) {
     let mode = match theme {
         ThemePreference::Light => ThemeMode::Light,
@@ -766,6 +945,7 @@ fn apply_theme(theme: ThemePreference, window: Option<&mut Window>, cx: &mut Con
             .unwrap_or(ThemeMode::Light),
     };
     Theme::change(mode, window, cx);
+    Theme::update(cx, apply_brand_palette);
 }
 
 fn input_value(input: &Entity<InputState>, cx: &Context<LauncherApp>) -> String {
@@ -1729,9 +1909,9 @@ impl LauncherApp {
 
         div()
             .w_full()
-            .p_5()
-            .gap_4()
-            .rounded(px(12.))
+            .p_6()
+            .gap_5()
+            .rounded(px(16.))
             .border_1()
             .border_color(border)
             .bg(popover)
@@ -1739,8 +1919,8 @@ impl LauncherApp {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let sidebar_bg = cx.theme().sidebar;
-        let border = cx.theme().border;
-        let muted_fg = cx.theme().muted_foreground;
+        let border = cx.theme().sidebar_border;
+        let sidebar_muted = cx.theme().sidebar_foreground.opacity(0.68);
         let active_account = self
             .accounts
             .active()
@@ -1783,7 +1963,7 @@ impl LauncherApp {
 
         Sidebar::new("void-launcher-sidebar")
             .collapsible(SidebarCollapsible::None)
-            .w(px(228.))
+            .w(px(236.))
             .h_full()
             .bg(sidebar_bg)
             .border_r_1()
@@ -1791,12 +1971,12 @@ impl LauncherApp {
             .header(
                 SidebarHeader::new().child(
                     h_flex()
-                        .gap_3()
+                        .gap_4()
                         .items_center()
                         .child(
                             div()
-                                .size_9()
-                                .rounded(px(10.))
+                                .size(px(40.))
+                                .rounded(px(12.))
                                 .bg(cx.theme().primary)
                                 .text_color(cx.theme().primary_foreground)
                                 .flex()
@@ -1807,12 +1987,12 @@ impl LauncherApp {
                         )
                         .child(
                             v_flex()
-                                .gap_0p5()
-                                .child(div().font_bold().child("Void Launcher"))
+                                .gap_1()
+                                .child(div().text_lg().font_bold().child("Void Launcher"))
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(muted_fg)
+                                        .text_color(sidebar_muted)
                                         .child("Minecraft · Rust"),
                                 ),
                         ),
@@ -1831,10 +2011,15 @@ impl LauncherApp {
                 SidebarFooter::new().child(
                     v_flex()
                         .w_full()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted_fg).child("当前账户"))
+                        .gap_2()
+                        .child(div().text_xs().text_color(sidebar_muted).child("当前账户"))
                         .child(div().text_sm().font_bold().child(active_account))
-                        .child(div().text_xs().text_color(muted_fg).child(download_text)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(sidebar_muted)
+                                .child(download_text),
+                        ),
                 ),
             )
             .into_any_element()
@@ -1851,32 +2036,28 @@ impl LauncherApp {
             format_bytes(self.platform.total_memory_bytes)
         );
         h_flex()
-            .h(px(64.))
+            .h(px(72.))
             .flex_shrink_0()
             .items_center()
             .justify_between()
-            .px_6()
+            .px_8()
             .border_b_1()
             .border_color(border)
             .child(
                 v_flex()
-                    .gap_0p5()
-                    .child(div().text_lg().font_bold().child(title))
+                    .gap_1()
+                    .child(div().text_xl().font_bold().child(title))
                     .child(div().text_xs().text_color(muted_fg).child(platform_text)),
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap_4()
                     .items_center()
                     .child(
                         Button::new("header-refresh-versions")
                             .header_action()
                             .secondary()
-                            .label(if self.versions_loading {
-                                "刷新中…"
-                            } else {
-                                "刷新版本"
-                            })
+                            .label("刷新版本")
                             .disabled(self.versions_loading)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
                     )
@@ -1908,19 +2089,19 @@ impl LauncherApp {
         };
         Some(
             div()
-                .mx_6()
-                .mt_4()
-                .px_4()
-                .py_3()
-                .rounded(px(8.))
+                .mx_8()
+                .mt_6()
+                .px_5()
+                .py_4()
+                .rounded(px(12.))
                 .border_1()
                 .border_color(color)
                 .bg(cx.theme().popover)
                 .child(
                     h_flex()
-                        .gap_2()
+                        .gap_3()
                         .items_center()
-                        .child(div().size_2().rounded_full().bg(color))
+                        .child(div().size(px(8.)).rounded_full().bg(color))
                         .child(
                             div()
                                 .text_sm()
@@ -1937,7 +2118,7 @@ impl LauncherApp {
             return None;
         }
         let muted_fg = cx.theme().muted_foreground;
-        let track = cx.theme().border;
+        let track = cx.theme().muted;
         let primary = cx.theme().primary;
         let progress = self.download.progress;
         let fraction = if progress.bytes_total == 0 {
@@ -1985,12 +2166,19 @@ impl LauncherApp {
                     h_flex()
                         .justify_between()
                         .items_center()
-                        .gap_3()
+                        .gap_4()
                         .flex_wrap()
-                        .child(div().font_bold().child(title))
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().font_bold().child(title))
+                                .child(div().text_sm().text_color(muted_fg).child(subtitle)),
+                        )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_3()
                                 .child(
                                     Button::new("download-toggle")
                                         .toolbar_action()
@@ -2009,11 +2197,7 @@ impl LauncherApp {
                                     Button::new("download-cancel")
                                         .toolbar_action()
                                         .danger()
-                                        .label(if self.download.cancelling {
-                                            "取消中…"
-                                        } else {
-                                            "取消"
-                                        })
+                                        .label("取消")
                                         .disabled(self.download.cancelling)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.cancel_download(cx)),
@@ -2022,28 +2206,23 @@ impl LauncherApp {
                         ),
                 )
                 .child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_sm().text_color(muted_fg).child(subtitle))
+                    div()
+                        .w_full()
+                        .h(px(12.))
+                        .rounded_full()
+                        .bg(track)
+                        .overflow_hidden()
                         .child(
                             div()
-                                .w_full()
-                                .h(px(10.))
+                                .w(relative(visual_fraction))
+                                .h_full()
                                 .rounded_full()
-                                .bg(track)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .w(relative(visual_fraction))
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(primary),
-                                ),
+                                .bg(primary),
                         ),
                 );
         if !self.download.recent.is_empty() {
             card = card.child(
-                v_flex().gap_2().children(
+                v_flex().gap_3().children(
                     self.download
                         .recent
                         .iter()
@@ -2069,13 +2248,11 @@ impl LauncherApp {
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
-        let _popover = cx.theme().popover;
-
         let muted = cx.theme().muted;
+        let primary = cx.theme().primary;
         let muted_fg = cx.theme().muted_foreground;
         let success = cx.theme().success;
         let danger = cx.theme().danger;
-        let _warning = cx.theme().warning;
         let selected_id = self.selected_instance_id.clone();
         let selected = selected_id
             .as_deref()
@@ -2093,13 +2270,24 @@ impl LauncherApp {
             "添加账户"
         } else if !has_instance {
             "创建实例"
-        } else if selected_running {
-            "启动中…"
         } else {
             "启动游戏"
         };
 
         let hero = Self::card(cx)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(px(32.)).h(px(4.)).rounded_full().bg(primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_bold()
+                            .text_color(primary)
+                            .child("VOID LAUNCHER"),
+                    ),
+            )
             .child(div().text_2xl().font_bold().child("准备启动"))
             .child(
                 div().text_sm().text_color(muted_fg).child(
@@ -2127,36 +2315,51 @@ impl LauncherApp {
                     .gap_3()
                     .items_center()
                     .flex_wrap()
-                    .child(div().px_3().py_2().rounded(px(8.)).bg(muted).child(format!(
-                            "账户：{}",
-                            active_account
-                                .as_ref()
-                                .map(|account| format!(
-                                    "{}（{}）",
-                                    account.username,
-                                    account_kind_label(account.kind)
-                                ))
-                                .unwrap_or_else(|| "未登录".into())
-                        )))
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .rounded(px(10.))
+                            .bg(muted)
+                            .child(format!(
+                                "账户：{}",
+                                active_account
+                                    .as_ref()
+                                    .map(|account| format!(
+                                        "{}（{}）",
+                                        account.username,
+                                        account_kind_label(account.kind)
+                                    ))
+                                    .unwrap_or_else(|| "未登录".into())
+                            )),
+                    )
                     .when_some(selected.as_ref(), |row, instance| {
-                        row.child(div().px_3().py_2().rounded(px(8.)).bg(muted).child(format!(
-                            "{}：{} · {}",
-                            if instance.source == InstanceSource::Local {
-                                "本机实例"
-                            } else {
-                                "目录模式"
-                            },
-                            match (instance.source, instance.mode) {
-                                (InstanceSource::Local, GameDirectoryMode::Isolated) => "实例隔离",
-                                (InstanceSource::Local, GameDirectoryMode::Shared) =>
-                                    "共享 .minecraft",
-                                (InstanceSource::Managed, GameDirectoryMode::Isolated) =>
-                                    "实例隔离",
-                                (InstanceSource::Managed, GameDirectoryMode::Shared) =>
-                                    "共享 .minecraft",
-                            },
-                            shorten_path(&instance.game_dir)
-                        )))
+                        row.child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .rounded(px(10.))
+                                .bg(muted)
+                                .child(format!(
+                                    "{}：{} · {}",
+                                    if instance.source == InstanceSource::Local {
+                                        "本机实例"
+                                    } else {
+                                        "目录模式"
+                                    },
+                                    match (instance.source, instance.mode) {
+                                        (InstanceSource::Local, GameDirectoryMode::Isolated) =>
+                                            "实例隔离",
+                                        (InstanceSource::Local, GameDirectoryMode::Shared) =>
+                                            "共享 .minecraft",
+                                        (InstanceSource::Managed, GameDirectoryMode::Isolated) =>
+                                            "实例隔离",
+                                        (InstanceSource::Managed, GameDirectoryMode::Shared) =>
+                                            "共享 .minecraft",
+                                    },
+                                    shorten_path(&instance.game_dir)
+                                )),
+                        )
                     })
                     .when_some(running.clone(), |row, status| {
                         let (text, color) = match status {
@@ -2170,8 +2373,8 @@ impl LauncherApp {
             )
             .child(
                 h_flex()
-                    .gap_3()
-                    .pt_1()
+                    .gap_4()
+                    .pt_2()
                     .flex_wrap()
                     .child(
                         Button::new("home-primary")
@@ -2217,7 +2420,7 @@ impl LauncherApp {
                     ),
             );
 
-        let mut content = v_flex().w_full().gap_4().child(hero);
+        let mut content = v_flex().w_full().gap_6().child(hero);
 
         if let Some(download_card) = self.render_download_card(cx) {
             content = content.child(download_card);
@@ -2228,6 +2431,8 @@ impl LauncherApp {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_4()
+                    .flex_wrap()
                     .child(div().font_bold().child("最近启动日志"))
                     .child(
                         div()
@@ -2248,11 +2453,11 @@ impl LauncherApp {
                     .w_full()
                     .h(px(260.))
                     .overflow_y_scroll()
-                    .rounded(px(8.))
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(border)
                     .bg(muted)
-                    .p_3()
+                    .p_4()
                     .font_family("Consolas")
                     .text_xs()
                     .child(self.log_tail.clone())
@@ -2264,8 +2469,8 @@ impl LauncherApp {
             .id("home-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
+            .p_8()
+            .gap_6()
             .child(content)
             .into_any_element()
     }
@@ -2275,7 +2480,7 @@ impl LauncherApp {
     fn render_instances(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
         let popover = cx.theme().popover;
-        let _muted = cx.theme().muted;
+        let muted = cx.theme().muted;
         let muted_fg = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let success = cx.theme().success;
@@ -2291,11 +2496,11 @@ impl LauncherApp {
             h_flex()
                 .justify_between()
                 .items_center()
-                .gap_3()
+                .gap_4()
                 .flex_wrap()
                 .child(
                     v_flex()
-                        .gap_1()
+                        .gap_2()
                         .min_w_0()
                         .child(div().font_bold().child("本机已有实例"))
                         .child(div().text_xs().text_color(muted_fg).child(format!(
@@ -2322,7 +2527,7 @@ impl LauncherApp {
             ))
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap_4()
                     .flex_wrap()
                     .items_end()
                     .child(labeled_input("实例名称", &self.inputs.instance_name, 200.))
@@ -2335,7 +2540,7 @@ impl LauncherApp {
                     .child(labeled_input("附加 JVM 参数", &self.inputs.jvm_args, 280.))
                     .child(
                         v_flex()
-                            .gap_2()
+                            .gap_4()
                             .child(
                                 Checkbox::new("instance-isolated")
                                     .label("实例隔离（推荐）")
@@ -2359,7 +2564,7 @@ impl LauncherApp {
             );
 
         let download_card = self.render_download_card(cx);
-        let mut page = v_flex().w_full().gap_4();
+        let mut page = v_flex().w_full().gap_6();
         if let Some(download_card) = download_card {
             page = page.child(download_card);
         }
@@ -2374,23 +2579,44 @@ impl LauncherApp {
                 .cloned()
                 .collect();
             let choices = h_flex()
-                .gap_3()
+                .gap_4()
                 .flex_wrap()
                 .children(latest.into_iter().map(|version| {
                     let id = version.id.clone();
-                    let label = version.id.clone();
-                    Button::new(format!("instance-pick-{label}"))
-                        .choice_action()
-                        .secondary()
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let value = id.clone();
-                            this.inputs.version_id.update(cx, |state, cx| {
-                                state.set_value(value, window, cx);
-                            });
-                            this.set_notice(NoticeKind::Info, format!("已填入版本 {}", id));
-                            cx.notify();
-                        }))
+                    let button_id = version.id.clone();
+                    let release_date = version.release_time.chars().take(10).collect::<String>();
+                    h_flex()
+                        .w(px(300.))
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(muted)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .child(div().font_bold().child(version.id))
+                                .child(div().text_xs().text_color(muted_fg).child(release_date)),
+                        )
+                        .child(
+                            Button::new(format!("instance-pick-{button_id}"))
+                                .inline_action()
+                                .secondary()
+                                .label("选用")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let value = id.clone();
+                                    this.inputs.version_id.update(cx, |state, cx| {
+                                        state.set_value(value, window, cx);
+                                    });
+                                    this.set_notice(NoticeKind::Info, format!("已填入版本 {}", id));
+                                    cx.notify();
+                                })),
+                        )
                 }));
             page = page.child(
                 Self::card(cx)
@@ -2437,8 +2663,8 @@ impl LauncherApp {
             let row =
                 div()
                     .w_full()
-                    .p_4()
-                    .rounded(px(10.))
+                    .p_5()
+                    .rounded(px(14.))
                     .border_1()
                     .border_color(if selected { primary } else { border })
                     .bg(popover)
@@ -2446,15 +2672,16 @@ impl LauncherApp {
                         h_flex()
                             .justify_between()
                             .items_start()
-                            .gap_4()
+                            .gap_5()
+                            .flex_wrap()
                             .child(
                                 v_flex()
-                                    .gap_1()
+                                    .gap_2()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(260.))
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap_3()
                                             .items_center()
                                             .child(div().font_bold().child(instance.name.clone()))
                                             .when(selected, |row| {
@@ -2496,7 +2723,7 @@ impl LauncherApp {
                             )
                             .child(
                                 h_flex()
-                                    .gap_3()
+                                    .gap_4()
                                     .flex_wrap()
                                     .justify_end()
                                     .child(
@@ -2524,7 +2751,7 @@ impl LauncherApp {
                                         Button::new(format!("instance-launch-{launch_id}"))
                                             .compact_action()
                                             .primary()
-                                            .label(if is_running { "运行中" } else { "启动" })
+                                            .label("启动")
                                             .disabled(is_running)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.launch_instance(&launch_id, cx);
@@ -2545,7 +2772,7 @@ impl LauncherApp {
                                         Button::new(format!("instance-remove-{remove_id}"))
                                             .compact_action()
                                             .ghost()
-                                            .label("移除记录")
+                                            .label("移除")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.remove_instance_record(&remove_id, cx);
                                             })),
@@ -2559,8 +2786,8 @@ impl LauncherApp {
             .id("instances-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
+            .p_8()
+            .gap_6()
             .child(page)
             .into_any_element()
     }
@@ -2618,19 +2845,19 @@ impl LauncherApp {
                 .flex_wrap()
                 .child(
                     v_flex()
-                        .gap_1()
+                        .gap_2()
                         .child(div().text_lg().font_bold().child("Minecraft 版本"))
                         .child(div().text_sm().text_color(muted_fg).child(summary)),
                 )
                 .child(
                     h_flex()
-                        .gap_3()
+                        .gap_4()
                         .items_end()
                         .flex_wrap()
                         .child(
                             v_flex()
                                 .w(px(250.))
-                                .gap_1()
+                                .gap_2()
                                 .child(div().text_xs().child("筛选版本"))
                                 .child(
                                     Input::new(&self.inputs.version_search)
@@ -2640,7 +2867,7 @@ impl LauncherApp {
                                 ),
                         )
                         .child(
-                            h_flex().h(px(32.)).items_center().child(
+                            h_flex().h(px(38.)).items_center().child(
                                 Checkbox::new("show-snapshots")
                                     .label("显示快照版")
                                     .checked(self.show_snapshots)
@@ -2654,7 +2881,7 @@ impl LauncherApp {
                 ),
         );
 
-        let mut page = v_flex().w_full().gap_4().child(header);
+        let mut page = v_flex().w_full().gap_6().child(header);
         if !self.versions_loaded {
             page = page.child(
                 Self::card(cx)
@@ -2700,15 +2927,16 @@ impl LauncherApp {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .px_4()
-                    .py_3()
-                    .rounded(px(8.))
+                    .px_5()
+                    .py_4()
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(border)
                     .bg(muted)
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_4()
+                            .flex_wrap()
                             .items_center()
                             .child(div().font_bold().child(version.id.clone()))
                             .child(status_badge(
@@ -2745,15 +2973,15 @@ impl LauncherApp {
                             })),
                     )
             });
-            page = page.child(v_flex().w_full().gap_3().children(rows));
+            page = page.child(v_flex().w_full().gap_4().children(rows));
         }
 
         v_flex()
             .id("versions-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
+            .p_8()
+            .gap_6()
             .child(page)
             .into_any_element()
     }
@@ -2767,8 +2995,9 @@ impl LauncherApp {
         let primary = cx.theme().primary;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
 
-        let mut page = v_flex().w_full().gap_4().child(
+        let mut page = v_flex().w_full().gap_6().child(
             div().text_sm().text_color(muted_fg).child(
                 "支持 Microsoft 正版、离线账户和 Yggdrasil / authlib-injector。令牌只写入系统凭据库；不可用时仅保留当前会话。",
             ),
@@ -2800,11 +3029,7 @@ impl LauncherApp {
                 };
                 let remove_button = Button::new(format!("account-remove-{remove_button_id}"))
                     .compact_action()
-                    .label(if confirming_removal {
-                        "确认移除"
-                    } else {
-                        "移除"
-                    });
+                    .label("移除");
                 let remove_button = if confirming_removal {
                     remove_button.danger()
                 } else {
@@ -2814,20 +3039,21 @@ impl LauncherApp {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap_4()
-                    .p_4()
-                    .rounded(px(8.))
+                    .gap_5()
+                    .flex_wrap()
+                    .p_5()
+                    .rounded(px(14.))
                     .border_1()
                     .border_color(if is_active { primary } else { border })
                     .bg(muted)
                     .child(
                         v_flex()
-                            .gap_1()
+                            .gap_2()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(260.))
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_3()
                                     .items_center()
                                     .child(div().font_bold().child(account.username.clone()))
                                     .child(status_badge(
@@ -2846,8 +3072,10 @@ impl LauncherApp {
                     )
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_4()
                             .items_center()
+                            .justify_end()
+                            .flex_wrap()
                             .when(!is_active, |row| {
                                 row.child(
                                     Button::new(format!("account-activate-{activate_button_id}"))
@@ -2859,12 +3087,17 @@ impl LauncherApp {
                                         })),
                                 )
                             })
+                            .when(confirming_removal, |row| {
+                                row.child(
+                                    div().text_xs().text_color(danger).child("再次点击即移除"),
+                                )
+                            })
                             .child(remove_button.on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_account(&remove_id, cx);
                             }))),
                     )
             });
-            page = page.child(v_flex().w_full().gap_3().children(rows));
+            page = page.child(v_flex().w_full().gap_4().children(rows));
         }
 
         let offline = Self::card(cx)
@@ -2873,7 +3106,7 @@ impl LauncherApp {
                 "离线 UUID 使用 Java 的 OfflinePlayer 算法生成；适合本地测试，不提供正版所有权验证。",
             ))
             .child(
-                h_flex().gap_3().items_end().flex_wrap()
+                h_flex().gap_4().items_end().flex_wrap()
                     .child(labeled_input("玩家名", &self.inputs.offline_name, 240.))
                     .child(
                         Button::new("account-add-offline").form_action()
@@ -2889,10 +3122,10 @@ impl LauncherApp {
                 "输入认证服务器地址；如果只填站点根地址，启动器会尝试读取 X-Authlib-Injector-API-Location 或使用 /api/yggdrasil。",
             ))
             .child(
-                v_flex().gap_3()
+                v_flex().gap_4()
                     .child(labeled_input("服务器地址", &self.inputs.ygg_server, 460.))
                     .child(
-                        h_flex().gap_3().flex_wrap()
+                        h_flex().gap_4().flex_wrap()
                             .child(labeled_input("登录名（通常为邮箱）", &self.inputs.ygg_username, 250.))
                             .child(labeled_password_input("密码", &self.inputs.ygg_password, 250.))
                             .child(
@@ -2917,11 +3150,11 @@ impl LauncherApp {
             .when(!has_client_id, |card| {
                 card.child(
                     div()
-                        .rounded(px(8.))
+                        .rounded(px(12.))
                         .border_1()
                         .border_color(warning)
-                        .px_3()
-                        .py_2()
+                        .px_4()
+                        .py_3()
                         .child(
                             v_flex()
                                 .gap_1()
@@ -2941,11 +3174,11 @@ impl LauncherApp {
                 )
             })
             .child(
-                h_flex().gap_2()
+                h_flex().gap_4().flex_wrap()
                     .child(
-                        Button::new("account-login-microsoft").wide_action()
+                        Button::new("account-login-microsoft").form_action()
                             .primary()
-                            .label("打开浏览器登录 Microsoft")
+                            .label("登录 Microsoft")
                             .disabled(!has_client_id)
                             .on_click(cx.listener(|this, _, _, cx| this.start_microsoft_login(cx))),
                     )
@@ -2968,8 +3201,8 @@ impl LauncherApp {
             .id("accounts-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
+            .p_8()
+            .gap_6()
             .child(page)
             .into_any_element()
     }
@@ -2999,7 +3232,7 @@ impl LauncherApp {
         let java_installations = self.java_installations.clone();
         let java_scan_running = self.java_scan_running;
         let java_scan_completed = self.java_scan_completed;
-        let mut detected_java = v_flex().gap_3();
+        let mut detected_java = v_flex().gap_4();
         if java_scan_running {
             detected_java = detected_java.child(
                 div()
@@ -3025,12 +3258,12 @@ impl LauncherApp {
                 detected_java = detected_java.child(
                     h_flex()
                         .w_full()
-                        .gap_3()
+                        .gap_4()
                         .justify_between()
                         .items_center()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
+                        .px_4()
+                        .py_3()
+                        .rounded(px(12.))
                         .border_1()
                         .border_color(border)
                         .bg(muted)
@@ -3041,7 +3274,7 @@ impl LauncherApp {
                                 .flex_1()
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .gap_3()
                                         .items_center()
                                         .child(div().font_bold().child(version))
                                         .child(div().text_xs().text_color(muted_fg).child(vendor)),
@@ -3109,16 +3342,21 @@ impl LauncherApp {
                 )
             };
             div()
-                .text_xs()
-                .text_color(primary)
-                .child(text)
+                .w_full()
+                .px_4()
+                .py_3()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(border)
+                .bg(muted)
+                .child(div().text_xs().text_color(primary).child(text))
                 .into_any_element()
         });
         let java_disk_button = if java_disk_scan_running {
             Button::new("settings-scan-java-disks")
                 .toolbar_action()
                 .danger()
-                .label("停止全盘扫描")
+                .label("停止扫描")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_full_disk_java_scan(cx);
                 }))
@@ -3126,26 +3364,50 @@ impl LauncherApp {
             Button::new("settings-scan-java-disks")
                 .toolbar_action()
                 .secondary()
-                .label("全盘扫描 Java")
+                .label("全盘扫描")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_full_disk_java_scan(cx);
                 }))
         };
 
         let java_download_active = self.java_download.active;
-        let mut java_download_buttons = h_flex().gap_3().items_center().flex_wrap();
-        for major in [8u32, 17, 21, 25] {
-            java_download_buttons = java_download_buttons.child(
-                Button::new(format!("settings-download-java-{major}"))
-                    .choice_wide_action()
-                    .secondary()
-                    .label(format!("下载 Java {major}"))
+        let java_major_index = JAVA_DOWNLOAD_MAJORS
+            .iter()
+            .position(|major| *major == self.java_download_major)
+            .unwrap_or(2);
+        let java_version_choices = RadioGroup::horizontal("java-download-version")
+            .gap_4()
+            .selected_index(Some(java_major_index))
+            .disabled(java_download_active)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                if let Some(major) = JAVA_DOWNLOAD_MAJORS.get(*index) {
+                    this.java_download_major = *major;
+                    cx.notify();
+                }
+            }))
+            .children(JAVA_DOWNLOAD_MAJORS.into_iter().map(|major| {
+                Radio::new(format!("java-version-{major}")).label(format!("Java {major}"))
+            }));
+        let java_download_controls = h_flex()
+            .gap_5()
+            .items_center()
+            .flex_wrap()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_xs().text_color(muted_fg).child("目标版本"))
+                    .child(java_version_choices),
+            )
+            .child(
+                Button::new("settings-download-java")
+                    .form_action()
+                    .primary()
+                    .label("下载 Java")
                     .disabled(java_download_active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_java_download(major, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_java_download(this.java_download_major, cx);
                     })),
             );
-        }
         let java_download_panel = (self.java_download.active
             || !self.java_download.recent.is_empty())
         .then(|| {
@@ -3178,25 +3440,26 @@ impl LauncherApp {
                 .map(|total| (self.java_download.downloaded as f32 / total as f32).clamp(0.0, 1.0));
             let mut panel = v_flex()
                 .w_full()
-                .gap_2()
-                .rounded(px(8.))
+                .gap_3()
+                .rounded(px(12.))
                 .border_1()
                 .border_color(border)
                 .bg(muted)
-                .px_3()
-                .py_3()
+                .px_4()
+                .py_4()
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
-                        .gap_3()
+                        .gap_4()
                         .flex_wrap()
                         .child(
                             v_flex()
-                                .gap_1()
+                                .gap_2()
                                 .min_w_0()
+                                .flex_1()
                                 .child(div().font_bold().child(title))
-                                .child(div().text_xs().text_color(muted_fg).child(subtitle)),
+                                .child(div().text_sm().text_color(muted_fg).child(subtitle)),
                         )
                         .when(active, |row| {
                             row.child(
@@ -3210,28 +3473,26 @@ impl LauncherApp {
                             )
                         }),
                 );
-            if active {
-                if let Some(fraction) = fraction {
-                    panel = panel.child(
-                        div()
-                            .w_full()
-                            .h(px(10.))
-                            .rounded_full()
-                            .bg(border)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w(relative(fraction))
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(primary),
-                            ),
-                    );
-                }
+            if active && let Some(fraction) = fraction {
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .h(px(12.))
+                        .rounded_full()
+                        .bg(border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(relative(fraction))
+                                .h_full()
+                                .rounded_full()
+                                .bg(primary),
+                        ),
+                );
             }
             if !self.java_download.recent.is_empty() {
                 panel = panel.child(
-                    v_flex().gap_1().children(
+                    v_flex().gap_2().children(
                         self.java_download
                             .recent
                             .iter()
@@ -3245,51 +3506,33 @@ impl LauncherApp {
             panel.into_any_element()
         });
 
-        let theme_buttons = h_flex()
-            .gap_3()
-            .child({
-                let button = Button::new("theme-system")
-                    .choice_action()
-                    .label("跟随系统");
-                let button = if self.settings.theme == ThemePreference::System {
-                    button.primary()
-                } else {
-                    button.secondary()
+        let theme_index = match self.settings.theme {
+            ThemePreference::System => 0,
+            ThemePreference::Light => 1,
+            ThemePreference::Dark => 2,
+        };
+        let theme_choices = RadioGroup::horizontal("theme-choice")
+            .gap_5()
+            .selected_index(Some(theme_index))
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                let theme = match index {
+                    0 => ThemePreference::System,
+                    1 => ThemePreference::Light,
+                    _ => ThemePreference::Dark,
                 };
-                button.on_click(cx.listener(|this, _, window, cx| {
-                    this.set_theme(ThemePreference::System, window, cx);
-                }))
-            })
-            .child({
-                let button = Button::new("theme-light").choice_action().label("亮色");
-                let button = if self.settings.theme == ThemePreference::Light {
-                    button.primary()
-                } else {
-                    button.secondary()
-                };
-                button.on_click(cx.listener(|this, _, window, cx| {
-                    this.set_theme(ThemePreference::Light, window, cx);
-                }))
-            })
-            .child({
-                let button = Button::new("theme-dark").choice_action().label("暗色");
-                let button = if self.settings.theme == ThemePreference::Dark {
-                    button.primary()
-                } else {
-                    button.secondary()
-                };
-                button.on_click(cx.listener(|this, _, window, cx| {
-                    this.set_theme(ThemePreference::Dark, window, cx);
-                }))
-            });
+                this.set_theme(theme, window, cx);
+            }))
+            .child(Radio::new("theme-system").label("跟随系统"))
+            .child(Radio::new("theme-light").label("亮色"))
+            .child(Radio::new("theme-dark").label("暗色"));
 
         let settings_card = Self::card(cx)
             .child(div().text_lg().font_bold().child("启动器设置"))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_4()
                     .child(
-                        h_flex().gap_3().items_end().flex_wrap()
+                        h_flex().gap_4().items_end().flex_wrap()
                             .child(labeled_input(
                                 "全局连接数（1–32）",
                                 &self.inputs.concurrency,
@@ -3310,16 +3553,16 @@ impl LauncherApp {
                     )),
             )
             .child(
-                v_flex().gap_2()
+                v_flex().gap_3()
                     .child(div().text_sm().font_bold().child("主题"))
-                    .child(theme_buttons),
+                    .child(theme_choices),
             )
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_4()
                             .items_end()
                             .flex_wrap()
                             .child(labeled_input(
@@ -3346,11 +3589,11 @@ impl LauncherApp {
             )
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_3()
                     .child(div().text_sm().font_bold().child("Java 运行环境"))
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_4()
                             .items_end()
                             .flex_wrap()
                             .child(labeled_input(
@@ -3369,11 +3612,7 @@ impl LauncherApp {
                             .child(
                                 Button::new("settings-detect-java").toolbar_action()
                                     .secondary()
-                                    .label(if java_scan_running {
-                                        "检测中…"
-                                    } else {
-                                        "检测本机 Java"
-                                    })
+                                    .label("检测 Java")
                                     .disabled(java_scan_running)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.detect_java(cx);
@@ -3412,7 +3651,7 @@ impl LauncherApp {
                 ),
             )
             .child(
-                h_flex().child(
+                h_flex().gap_4().child(
                     Button::new("settings-save").form_action()
                         .primary()
                         .label("保存并应用")
@@ -3423,19 +3662,19 @@ impl LauncherApp {
         let java_tools_card = Self::card(cx)
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(div().text_lg().font_bold().child("Java 下载与本机检测"))
                     .child(div().text_sm().text_color(muted_fg).child(
                         "下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试；不可用时会显式提示回退。",
                     )),
             )
-            .child(java_download_buttons)
+            .child(java_download_controls)
             .when_some(java_download_panel, |card, panel| card.child(panel))
             .child(detected_java);
 
         let info_card = Self::card(cx)
             .child(div().font_bold().child("运行信息"))
-            .child(v_flex().gap_3().children([
+            .child(v_flex().gap_4().children([
                 info_row(
                     "配置目录",
                     self.paths.config_dir().display().to_string(),
@@ -3483,12 +3722,12 @@ impl LauncherApp {
             .id("settings-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
+            .p_8()
+            .gap_6()
             .child(
                 v_flex()
                     .w_full()
-                    .gap_4()
+                    .gap_6()
                     .child(settings_card)
                     .child(java_tools_card)
                     .child(info_card),
@@ -3543,7 +3782,9 @@ impl LauncherApp {
             .into_owned();
 
         let mut card = Self::card(cx)
-            .max_w(px(720.))
+            .max_w(px(760.))
+            .p_8()
+            .gap_6()
             .child(
                 h_flex()
                     .gap_4()
@@ -3594,26 +3835,26 @@ impl LauncherApp {
             ))
             .child(minecraft_root_hint);
 
-        if let Some(notice) = &self.notice {
-            if notice.kind == NoticeKind::Error {
-                card = card.child(
-                    div()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(danger)
-                        .px_3()
-                        .py_2()
-                        .text_sm()
-                        .text_color(foreground)
-                        .child(notice.text.clone()),
-                );
-            }
+        if let Some(notice) = &self.notice
+            && notice.kind == NoticeKind::Error
+        {
+            card = card.child(
+                div()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(danger)
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(foreground)
+                    .child(notice.text.clone()),
+            );
         }
 
         let card = card.child(
             h_flex()
-                .gap_3()
-                .pt_2()
+                .gap_4()
+                .pt_4()
                 .flex_wrap()
                 .child(
                     Button::new("onboarding-default-root")
@@ -3640,7 +3881,7 @@ impl LauncherApp {
                 )
                 .child(
                     Button::new("onboarding-complete")
-                        .form_action()
+                        .wide_action()
                         .primary()
                         .label("完成并进入启动器")
                         .on_click(
@@ -3686,7 +3927,7 @@ impl Render for LauncherApp {
 fn labeled_input(label: &'static str, input: &Entity<InputState>, width: f32) -> AnyElement {
     v_flex()
         .w(px(width))
-        .gap_1()
+        .gap_2()
         .child(div().text_xs().child(label))
         .child(Input::new(input).aria_label(label))
         .into_any_element()
@@ -3699,7 +3940,7 @@ fn labeled_password_input(
 ) -> AnyElement {
     v_flex()
         .w(px(width))
-        .gap_1()
+        .gap_2()
         .child(div().text_xs().child(label))
         .child(Input::new(input).aria_label(label).mask_toggle())
         .into_any_element()
@@ -3707,11 +3948,12 @@ fn labeled_password_input(
 
 fn status_badge(label: impl Into<SharedString>, color: Hsla) -> AnyElement {
     div()
-        .px(px(8.))
-        .py(px(2.))
+        .px(px(10.))
+        .py(px(3.))
         .rounded(px(999.))
         .border_1()
-        .border_color(color)
+        .border_color(color.opacity(0.45))
+        .bg(color.opacity(0.12))
         .text_color(color)
         .text_xs()
         .child(label.into())
@@ -3722,14 +3964,14 @@ fn info_row(label: &'static str, value: String, border: Hsla, background: Hsla) 
     h_flex()
         .w_full()
         .items_center()
-        .gap_3()
-        .px_3()
-        .py_2()
-        .rounded(px(8.))
+        .gap_4()
+        .px_4()
+        .py_3()
+        .rounded(px(12.))
         .border_1()
         .border_color(border)
         .bg(background)
-        .child(div().w(px(96.)).flex_shrink_0().font_bold().child(label))
+        .child(div().w(px(112.)).flex_shrink_0().font_bold().child(label))
         .child(div().text_xs().min_w_0().child(value))
         .into_any_element()
 }
