@@ -4088,24 +4088,22 @@ impl LauncherApp {
                     ),
             )
             .child(
-                v_flex()
-                    .gap_6()
-                    .child(labeled_input(
-                        "Microsoft OAuth 客户端 ID（Azure 应用注册）",
-                        &self.inputs.msa_client_id,
-                        520.,
-                    ))
-                    .child(
-                        h_flex().gap_4().child(
-                            Button::new("settings-save")
-                                .form_action()
-                                .primary()
-                                .label("保存并应用")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_settings(window, cx)
-                                })),
-                        ),
-                    ),
+                labeled_input(
+                    "Microsoft OAuth 客户端 ID（Azure 应用注册）",
+                    &self.inputs.msa_client_id,
+                    520.,
+                ),
+            )
+            .child(
+                h_flex().gap_4().child(
+                    Button::new("settings-save")
+                        .form_action()
+                        .primary()
+                        .label("保存并应用")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_settings(window, cx)
+                        })),
+                ),
             );
 
         let java_tools_card = Self::card(cx)
