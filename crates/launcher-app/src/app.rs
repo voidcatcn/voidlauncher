@@ -2298,6 +2298,7 @@ impl LauncherApp {
                         .child(
                             h_flex()
                                 .gap_3()
+                                .items_center()
                                 .child(
                                     Button::new("download-toggle")
                                         .toolbar_action()
@@ -3368,7 +3369,7 @@ impl LauncherApp {
                 v_flex().gap_4()
                     .child(labeled_input("服务器地址", &self.inputs.ygg_server, 460.))
                     .child(
-                        h_flex().gap_4().flex_wrap()
+                        h_flex().gap_4().items_end().flex_wrap()
                             .child(labeled_input("登录名（通常为邮箱）", &self.inputs.ygg_username, 250.))
                             .child(labeled_password_input("密码", &self.inputs.ygg_password, 250.))
                             .child(
@@ -3422,7 +3423,7 @@ impl LauncherApp {
                 )
             })
             .child(
-                h_flex().gap_4().flex_wrap()
+                h_flex().gap_4().items_center().flex_wrap()
                     .child(
                         Button::new("account-login-microsoft").form_action()
                             .primary()
@@ -3639,25 +3640,25 @@ impl LauncherApp {
             .children(JAVA_DOWNLOAD_MAJORS.into_iter().map(|major| {
                 Radio::new(format!("java-version-{major}")).label(format!("Java {major}"))
             }));
-        let java_download_controls = h_flex()
-            .gap_5()
-            .items_center()
-            .flex_wrap()
+        let java_download_controls = v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(muted_fg).child("目标版本"))
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_xs().text_color(muted_fg).child("目标版本"))
-                    .child(java_version_choices),
-            )
-            .child(
-                Button::new("settings-download-java")
-                    .form_action()
-                    .primary()
-                    .label("下载 Java")
-                    .disabled(java_download_active)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_java_download(this.java_download_major, cx);
-                    })),
+                h_flex()
+                    .gap_5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(java_version_choices)
+                    .child(
+                        Button::new("settings-download-java")
+                            .form_action()
+                            .primary()
+                            .label("下载 Java")
+                            .disabled(java_download_active)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_java_download(this.java_download_major, cx);
+                            })),
+                    ),
             );
         let java_download_panel = (self.java_download.active
             || !self.java_download.recent.is_empty())
@@ -4111,6 +4112,7 @@ impl LauncherApp {
             h_flex()
                 .gap_4()
                 .pt_4()
+                .items_center()
                 .flex_wrap()
                 .child(
                     Button::new("onboarding-default-root")
