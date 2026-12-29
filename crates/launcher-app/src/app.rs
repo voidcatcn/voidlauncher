@@ -102,7 +102,6 @@ trait AppButtonSize {
     fn header_action(self) -> Self;
     fn toolbar_action(self) -> Self;
     fn form_action(self) -> Self;
-    fn wide_action(self) -> Self;
     fn compact_action(self) -> Self;
     fn inline_action(self) -> Self;
     fn inline_toolbar_action(self) -> Self;
@@ -110,31 +109,27 @@ trait AppButtonSize {
 
 impl AppButtonSize for Button {
     fn header_action(self) -> Self {
-        self.h(px(36.)).w(px(112.))
+        self.h(px(32.)).w(px(96.))
     }
 
     fn toolbar_action(self) -> Self {
-        self.h(px(38.)).w(px(136.))
-    }
-
-    fn form_action(self) -> Self {
-        self.h(px(38.)).w(px(160.))
-    }
-
-    fn wide_action(self) -> Self {
-        self.h(px(38.)).w(px(220.))
-    }
-
-    fn compact_action(self) -> Self {
         self.h(px(34.)).w(px(112.))
     }
 
+    fn form_action(self) -> Self {
+        self.h(px(34.)).w(px(128.))
+    }
+
+    fn compact_action(self) -> Self {
+        self.h(px(30.)).w(px(96.))
+    }
+
     fn inline_action(self) -> Self {
-        self.h(px(34.)).w(px(84.))
+        self.h(px(30.)).w(px(72.))
     }
 
     fn inline_toolbar_action(self) -> Self {
-        self.h(px(38.)).w(px(84.))
+        self.h(px(34.)).w(px(76.))
     }
 }
 
@@ -1909,9 +1904,9 @@ impl LauncherApp {
 
         div()
             .w_full()
-            .p_6()
-            .gap_5()
-            .rounded(px(16.))
+            .p_5()
+            .gap_4()
+            .rounded(px(14.))
             .border_1()
             .border_color(border)
             .bg(popover)
@@ -2273,112 +2268,148 @@ impl LauncherApp {
         } else {
             "启动游戏"
         };
+        let title = selected
+            .as_ref()
+            .map(|instance| instance.name.clone())
+            .unwrap_or_else(|| "开始游戏".into());
+        let subtitle = selected
+            .as_ref()
+            .map(|instance| {
+                format!(
+                    "Minecraft {} · {}",
+                    instance.version_id,
+                    instance.loader.as_deref().unwrap_or("标准安装")
+                )
+            })
+            .unwrap_or_else(|| {
+                if active_account.is_none() {
+                    "先添加账户，再创建一个 Minecraft 实例。".into()
+                } else {
+                    "账户已就绪，创建或导入一个实例即可开始。".into()
+                }
+            });
+        let status = running.clone().map(|status| match status {
+            GameStatus::Running => ("运行中", success),
+            GameStatus::Exited { success: true, .. } => ("已正常退出", muted_fg),
+            GameStatus::Exited { success: false, .. } => ("异常退出", danger),
+            GameStatus::Failed(_) => ("启动失败", danger),
+        });
+
+        let account_panel = v_flex()
+            .flex_1()
+            .min_w(px(230.))
+            .gap_1()
+            .p_3()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border)
+            .bg(muted)
+            .child(div().text_xs().text_color(muted_fg).child("当前账户"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div().font_bold().child(
+                            active_account
+                                .as_ref()
+                                .map(|account| account.username.clone())
+                                .unwrap_or_else(|| "未登录".into()),
+                        ),
+                    )
+                    .when_some(active_account.as_ref(), |row, account| {
+                        let kind_color = match account.kind {
+                            AccountKind::Microsoft => primary,
+                            AccountKind::Offline => muted_fg,
+                            AccountKind::Yggdrasil => success,
+                        };
+                        row.child(status_badge(account_kind_label(account.kind), kind_color))
+                    }),
+            );
+
+        let instance_panel = selected.as_ref().map(|instance| {
+            let mode = match instance.mode {
+                GameDirectoryMode::Isolated => "实例隔离",
+                GameDirectoryMode::Shared => "共享 .minecraft",
+            };
+            v_flex()
+                .flex_1()
+                .min_w(px(230.))
+                .gap_1()
+                .p_3()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(border)
+                .bg(muted)
+                .child(div().text_xs().text_color(muted_fg).child("游戏目录"))
+                .child(
+                    div()
+                        .font_bold()
+                        .min_w_0()
+                        .child(shorten_path(&instance.game_dir)),
+                )
+                .child(div().text_xs().text_color(muted_fg).child(format!(
+                    "{} · {}",
+                    if instance.source == InstanceSource::Local {
+                        "本机实例"
+                    } else {
+                        "托管实例"
+                    },
+                    mode
+                )))
+                .into_any_element()
+        });
 
         let hero = Self::card(cx)
             .child(
                 h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().w(px(32.)).h(px(4.)).rounded_full().bg(primary))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_bold()
-                            .text_color(primary)
-                            .child("VOID LAUNCHER"),
-                    ),
-            )
-            .child(div().text_2xl().font_bold().child("准备启动"))
-            .child(
-                div().text_sm().text_color(muted_fg).child(
-                    selected
-                        .as_ref()
-                        .map(|instance| {
-                            format!(
-                                "{} · Minecraft {} · {}",
-                                instance.name,
-                                instance.version_id,
-                                instance.loader.as_deref().unwrap_or("已安装")
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            if active_account.is_none() {
-                                "先添加账户，再创建并安装一个 Minecraft 版本。".into()
-                            } else {
-                                "还没有选择实例，请创建或安装一个版本。".into()
-                            }
-                        }),
-                ),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
+                    .justify_between()
+                    .items_start()
+                    .gap_4()
                     .flex_wrap()
                     .child(
-                        div()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(10.))
-                            .bg(muted)
-                            .child(format!(
-                                "账户：{}",
-                                active_account
-                                    .as_ref()
-                                    .map(|account| format!(
-                                        "{}（{}）",
-                                        account.username,
-                                        account_kind_label(account.kind)
-                                    ))
-                                    .unwrap_or_else(|| "未登录".into())
-                            )),
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(260.))
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().w(px(24.)).h(px(3.)).rounded_full().bg(primary))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_bold()
+                                            .text_color(primary)
+                                            .child("VOID LAUNCHER"),
+                                    ),
+                            )
+                            .child(div().text_2xl().font_bold().child(title))
+                            .child(div().text_sm().text_color(muted_fg).child(subtitle)),
                     )
-                    .when_some(selected.as_ref(), |row, instance| {
-                        row.child(
-                            div()
-                                .px_4()
-                                .py_2()
-                                .rounded(px(10.))
-                                .bg(muted)
-                                .child(format!(
-                                    "{}：{} · {}",
-                                    if instance.source == InstanceSource::Local {
-                                        "本机实例"
-                                    } else {
-                                        "目录模式"
-                                    },
-                                    match (instance.source, instance.mode) {
-                                        (InstanceSource::Local, GameDirectoryMode::Isolated) =>
-                                            "实例隔离",
-                                        (InstanceSource::Local, GameDirectoryMode::Shared) =>
-                                            "共享 .minecraft",
-                                        (InstanceSource::Managed, GameDirectoryMode::Isolated) =>
-                                            "实例隔离",
-                                        (InstanceSource::Managed, GameDirectoryMode::Shared) =>
-                                            "共享 .minecraft",
-                                    },
-                                    shorten_path(&instance.game_dir)
-                                )),
-                        )
-                    })
-                    .when_some(running.clone(), |row, status| {
-                        let (text, color) = match status {
-                            GameStatus::Running => ("运行中", success),
-                            GameStatus::Exited { success: true, .. } => ("已正常退出", muted_fg),
-                            GameStatus::Exited { success: false, .. } => ("异常退出", danger),
-                            GameStatus::Failed(_) => ("启动失败", danger),
-                        };
+                    .when_some(status, |row, (text, color)| {
                         row.child(status_badge(text, color))
                     }),
             )
             .child(
                 h_flex()
-                    .gap_4()
-                    .pt_2()
+                    .gap_3()
+                    .items_stretch()
+                    .flex_wrap()
+                    .child(account_panel)
+                    .when_some(instance_panel, |row, panel| row.child(panel)),
+            )
+            .child(div().w_full().h(px(1.)).bg(border))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
                     .flex_wrap()
                     .child(
                         Button::new("home-primary")
-                            .toolbar_action()
+                            .compact_action()
                             .primary()
                             .label(primary_label)
                             .disabled(has_account && has_instance && selected_running)
@@ -2398,79 +2429,78 @@ impl LauncherApp {
                                 }
                             })),
                     )
-                    .child(
-                        Button::new("home-stop")
-                            .toolbar_action()
-                            .danger()
-                            .label("停止游戏")
-                            .disabled(!selected_running)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(id) = this.selected_instance_id.clone() {
-                                    this.stop_instance(&id, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("home-refresh-log")
-                            .toolbar_action()
-                            .secondary()
-                            .label("刷新日志")
-                            .disabled(selected.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_selected_log(cx))),
-                    ),
+                    .when(selected_running, |row| {
+                        row.child(
+                            Button::new("home-stop")
+                                .compact_action()
+                                .danger()
+                                .label("停止游戏")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(id) = this.selected_instance_id.clone() {
+                                        this.stop_instance(&id, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(selected.is_some(), |row| {
+                        row.child(
+                            Button::new("home-refresh-log")
+                                .compact_action()
+                                .secondary()
+                                .label("刷新日志")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.refresh_selected_log(cx)),
+                                ),
+                        )
+                    }),
             );
 
-        let mut content = v_flex().w_full().gap_6().child(hero);
+        let mut content = v_flex().w_full().gap_5().child(hero);
 
         if let Some(download_card) = self.render_download_card(cx) {
             content = content.child(download_card);
         }
 
-        let log_card = Self::card(cx)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .flex_wrap()
-                    .child(div().font_bold().child("最近启动日志"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("仅展示当前启动的最后一段输出"),
-                    ),
-            )
-            .child(if self.log_tail.is_empty() {
-                div()
-                    .text_sm()
-                    .text_color(muted_fg)
-                    .child("启动游戏后会在这里显示内容，同时写入实例 logs 目录。")
-                    .into_any_element()
-            } else {
-                div()
-                    .id("home-log-scroll")
-                    .w_full()
-                    .h(px(260.))
-                    .overflow_y_scroll()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(muted)
-                    .p_4()
-                    .font_family("Consolas")
-                    .text_xs()
-                    .child(self.log_tail.clone())
-                    .into_any_element()
-            });
-        content = content.child(log_card);
+        if !self.log_tail.is_empty() {
+            let log_card = Self::card(cx)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(div().font_bold().child("最近启动日志"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("仅展示当前启动的最后一段输出"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("home-log-scroll")
+                        .w_full()
+                        .h(px(220.))
+                        .overflow_y_scroll()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(muted)
+                        .p_3()
+                        .font_family("Consolas")
+                        .text_xs()
+                        .child(self.log_tail.clone()),
+                );
+            content = content.child(log_card);
+        }
 
         v_flex()
             .id("home-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_8()
-            .gap_6()
+            .p_6()
+            .gap_5()
             .child(content)
             .into_any_element()
     }
@@ -2564,7 +2594,7 @@ impl LauncherApp {
             );
 
         let download_card = self.render_download_card(cx);
-        let mut page = v_flex().w_full().gap_6();
+        let mut page = v_flex().w_full().gap_5();
         if let Some(download_card) = download_card {
             page = page.child(download_card);
         }
@@ -2663,8 +2693,8 @@ impl LauncherApp {
             let row =
                 div()
                     .w_full()
-                    .p_5()
-                    .rounded(px(14.))
+                    .p_4()
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(if selected { primary } else { border })
                     .bg(popover)
@@ -2672,7 +2702,7 @@ impl LauncherApp {
                         h_flex()
                             .justify_between()
                             .items_start()
-                            .gap_5()
+                            .gap_4()
                             .flex_wrap()
                             .child(
                                 v_flex()
@@ -2786,8 +2816,8 @@ impl LauncherApp {
             .id("instances-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_8()
-            .gap_6()
+            .p_6()
+            .gap_5()
             .child(page)
             .into_any_element()
     }
@@ -2881,7 +2911,7 @@ impl LauncherApp {
                 ),
         );
 
-        let mut page = v_flex().w_full().gap_6().child(header);
+        let mut page = v_flex().w_full().gap_5().child(header);
         if !self.versions_loaded {
             page = page.child(
                 Self::card(cx)
@@ -2927,9 +2957,9 @@ impl LauncherApp {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .px_5()
-                    .py_4()
-                    .rounded(px(12.))
+                    .px_4()
+                    .py_3()
+                    .rounded(px(10.))
                     .border_1()
                     .border_color(border)
                     .bg(muted)
@@ -2980,8 +3010,8 @@ impl LauncherApp {
             .id("versions-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_8()
-            .gap_6()
+            .p_6()
+            .gap_5()
             .child(page)
             .into_any_element()
     }
@@ -2997,7 +3027,7 @@ impl LauncherApp {
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
 
-        let mut page = v_flex().w_full().gap_6().child(
+        let mut page = v_flex().w_full().gap_5().child(
             div().text_sm().text_color(muted_fg).child(
                 "支持 Microsoft 正版、离线账户和 Yggdrasil / authlib-injector。令牌只写入系统凭据库；不可用时仅保留当前会话。",
             ),
@@ -3039,10 +3069,10 @@ impl LauncherApp {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap_5()
+                    .gap_4()
                     .flex_wrap()
-                    .p_5()
-                    .rounded(px(14.))
+                    .p_4()
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(if is_active { primary } else { border })
                     .bg(muted)
@@ -3201,8 +3231,8 @@ impl LauncherApp {
             .id("accounts-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_8()
-            .gap_6()
+            .p_6()
+            .gap_5()
             .child(page)
             .into_any_element()
     }
@@ -3722,12 +3752,12 @@ impl LauncherApp {
             .id("settings-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_8()
-            .gap_6()
+            .p_6()
+            .gap_5()
             .child(
                 v_flex()
                     .w_full()
-                    .gap_6()
+                    .gap_5()
                     .child(settings_card)
                     .child(java_tools_card)
                     .child(info_card),
@@ -3782,9 +3812,9 @@ impl LauncherApp {
             .into_owned();
 
         let mut card = Self::card(cx)
-            .max_w(px(760.))
-            .p_8()
-            .gap_6()
+            .max_w(px(720.))
+            .p_6()
+            .gap_5()
             .child(
                 h_flex()
                     .gap_4()
@@ -3881,9 +3911,9 @@ impl LauncherApp {
                 )
                 .child(
                     Button::new("onboarding-complete")
-                        .wide_action()
+                        .form_action()
                         .primary()
-                        .label("完成并进入启动器")
+                        .label("进入启动器")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.finish_onboarding(window, cx)),
                         ),
