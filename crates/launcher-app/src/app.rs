@@ -2396,7 +2396,6 @@ impl LauncherApp {
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let background = cx.theme().background;
         let primary = cx.theme().primary;
-        let outline = cx.theme().muted_foreground;
         let selected_id = self.selected_instance_id.clone();
         let active_account = self.accounts.active().cloned();
         let running = selected_id
@@ -2418,52 +2417,13 @@ impl LauncherApp {
         let account_skin = active_account
             .as_ref()
             .and_then(|account| account.skin_path.as_deref());
-        let orbit_active = can_launch || selected_running;
-        let orbit_duration = if selected_running {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(9)
-        };
 
         let avatar_frame = div()
             .relative()
-            .size(px(152.))
+            .size(px(124.))
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_full()
-                    .border_2()
-                    .border_color(outline.opacity(0.72)),
-            )
-            .when(orbit_active, |frame| {
-                frame.child(
-                    div()
-                        .absolute()
-                        .left(px(72.))
-                        .top(px(-4.))
-                        .size(px(8.))
-                        .rounded_full()
-                        .bg(primary)
-                        .with_animation(
-                            "home-avatar-orbit",
-                            Animation::new(orbit_duration)
-                                .repeat()
-                                .with_easing(linear)
-                                .with_max_fps(30.),
-                            |this, delta| {
-                                let angle =
-                                    delta * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                                let x = 72.0 + 76.0 * angle.cos();
-                                let y = 72.0 + 76.0 * angle.sin();
-                                this.left(px(x)).top(px(y))
-                            },
-                        ),
-                )
-            })
             .child(skin_avatar(account_skin, &account_name, 124., 62., cx))
             .with_animation(
                 "home-avatar-enter",
