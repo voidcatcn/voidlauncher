@@ -10,6 +10,7 @@ pub mod model;
 pub mod network;
 pub mod rules;
 pub mod services;
+pub mod skin;
 pub mod storage;
 
 pub use auth::{AuthService, AuthSession, offline_uuid};

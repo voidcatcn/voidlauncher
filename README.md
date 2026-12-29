@@ -11,13 +11,13 @@
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
 - 可靠性：SHA-1 强制校验、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
 - Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java，支持全盘扫描（带进度与取消）及下载 Java 8 / 17 / 21 / 25；下载按 GraalVM → Zulu → OpenJDK（Temurin）顺序显式回退，留空时按版本要求使用 Mojang Runtime 或系统 Java，Java 17 缺失时回退 Java 21。
-- 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
+- 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector；离线账户支持 PNG 皮肤，并通过启动器管理的本地资源包生效。
 - 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
 - 实例：实例隔离 + 全局内容缓存，或共享 `.minecraft` 目录。
 - 本机实例识别：扫描所选 `.minecraft/versions`，自动导入原版、Fabric、Forge、NeoForge、Quilt 版本，识别版本隔离目录与 `inheritsFrom` 继承元数据，并兼容 `<版本>-natives`。
 - 首次启动 OOBE：设置 Minecraft 根目录，默认位置已预填，可用系统文件夹选择器选择目录；后续可在设置页修改，已有实例不会被移动，选择目录后会自动扫描本机实例。
 - 启动：规则过滤、跨平台参数替换、natives 安全解压、进程组 / Windows Job Object 进程树回收、日志捕获与令牌脱敏。
-- 界面：主页、实例、版本安装、账户、设置；支持跟随系统 / 亮色 / 暗色主题。
+- 界面：精简主页（启动游戏、选择实例、皮肤头像与名称）、实例、版本安装、账户、设置；支持跟随系统 / 亮色 / 暗色主题。
 - 平台操作边界：`launcher-platform` 统一封装目录、凭据库、文件锁、进程树、Java 探测、系统内存、浏览器打开与原生目录选择器。
 
 ## 工作区

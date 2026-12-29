@@ -71,6 +71,7 @@ impl AuthService {
             server_name: None,
             created_at: now,
             last_used_at: Some(now),
+            skin_path: None,
         };
         let session = AuthSession {
             account_id,
@@ -141,6 +142,7 @@ impl AuthService {
             server_name,
             created_at: now,
             last_used_at: Some(now),
+            skin_path: None,
         };
         let session = AuthSession {
             account_id,
@@ -366,6 +368,7 @@ impl AuthService {
             server_name: None,
             created_at: now,
             last_used_at: Some(now),
+            skin_path: None,
         };
         let session = AuthSession {
             account_id,
@@ -976,6 +979,7 @@ mod tests {
             server_name: None,
             created_at: Utc::now(),
             last_used_at: None,
+            skin_path: None,
         };
         let session = service
             .refresh(&account, Some("client-id"))

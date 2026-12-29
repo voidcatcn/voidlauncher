@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::{Radio, RadioGroup};
@@ -25,7 +26,7 @@ use launcher_core::{
     GameStatus, InstallRequest, InstalledVersion, InstanceRecord, InstanceSource, InstancesFile,
     JavaDownloadEvent, JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService,
     LauncherServices, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
-    discover_local_versions, save_accounts, save_instances, save_settings, split_arguments,
+    discover_local_versions, save_accounts, save_instances, save_settings, skin, split_arguments,
 };
 use launcher_platform::{
     AppPaths, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress, JavaSource,
@@ -99,6 +100,7 @@ struct FormInputs {
 }
 
 trait AppButtonSize {
+    fn hero_action(self) -> Self;
     fn header_action(self) -> Self;
     fn toolbar_action(self) -> Self;
     fn form_action(self) -> Self;
@@ -108,6 +110,10 @@ trait AppButtonSize {
 }
 
 impl AppButtonSize for Button {
+    fn hero_action(self) -> Self {
+        self.h(px(50.)).w(px(240.))
+    }
+
     fn header_action(self) -> Self {
         self.h(px(32.)).w(px(96.))
     }
@@ -191,6 +197,10 @@ enum UiEvent {
     },
     MinecraftFolderPicked(PathBuf),
     JavaFilePicked(PathBuf),
+    SkinFilePicked {
+        account_id: Option<String>,
+        path: PathBuf,
+    },
     JavaDiscovered(Vec<JavaInstallation>),
     JavaDiskScanProgress(JavaScanProgress),
     JavaDiskScanFinished {
@@ -232,6 +242,7 @@ pub struct LauncherApp {
     pending_account_removal: Option<String>,
     pending_minecraft_root: Option<PathBuf>,
     pending_java_path: Option<PathBuf>,
+    pending_offline_skin: Option<PathBuf>,
     java_installations: Vec<JavaInstallation>,
     java_scan_running: bool,
     java_scan_completed: bool,
@@ -243,7 +254,6 @@ pub struct LauncherApp {
     java_disk_scan_cancel: Option<Arc<AtomicBool>>,
     java_download: JavaDownloadUi,
     java_download_major: u32,
-    log_tail: String,
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
     _version_search_subscription: Subscription,
@@ -415,6 +425,7 @@ impl LauncherApp {
             pending_account_removal: None,
             pending_minecraft_root: None,
             pending_java_path: None,
+            pending_offline_skin: None,
             java_installations: Vec::new(),
             java_scan_running: true,
             java_scan_completed: false,
@@ -426,7 +437,6 @@ impl LauncherApp {
             java_disk_scan_cancel: None,
             java_download: JavaDownloadUi::default(),
             java_download_major: 21,
-            log_tail: String::new(),
             event_tx,
             _event_task: event_task,
             _version_search_subscription: version_search_subscription,
@@ -527,7 +537,6 @@ impl LauncherApp {
                 result,
             } => match result {
                 Ok(game) => {
-                    let log_file = game.log_file.clone();
                     self.running.insert(
                         instance_id.clone(),
                         RunningView {
@@ -535,7 +544,6 @@ impl LauncherApp {
                             status: GameStatus::Running,
                         },
                     );
-                    self.log_tail = read_log_tail(&log_file, 24 * 1024).unwrap_or_default();
                     self.set_notice(NoticeKind::Success, "Minecraft 已启动");
                 }
                 Err(error) => self.set_notice(NoticeKind::Error, format!("启动失败：{error}")),
@@ -546,8 +554,6 @@ impl LauncherApp {
             } => {
                 if let Some(view) = self.running.get_mut(&instance_id) {
                     view.status = status.clone();
-                    self.log_tail =
-                        read_log_tail(&view.game.log_file, 24 * 1024).unwrap_or_default();
                     match status {
                         GameStatus::Exited { code, success } => {
                             if success {
@@ -576,6 +582,9 @@ impl LauncherApp {
             UiEvent::JavaFilePicked(path) => {
                 self.pending_java_path = Some(path);
                 self.notice = None;
+            }
+            UiEvent::SkinFilePicked { account_id, path } => {
+                self.handle_skin_file_picked(account_id, path);
             }
             UiEvent::JavaDiscovered(installations) => {
                 self.merge_java_installations(installations);
@@ -947,10 +956,6 @@ fn input_value(input: &Entity<InputState>, cx: &Context<LauncherApp>) -> String 
     input.read(cx).value().trim().to_owned()
 }
 
-fn read_log_tail(path: &Path, max_bytes: usize) -> launcher_core::Result<String> {
-    launcher_core::launch::read_log_tail(path, max_bytes)
-}
-
 impl LauncherApp {
     fn refresh_versions(&mut self, cx: &mut Context<Self>) {
         if self.versions_loading {
@@ -1184,6 +1189,9 @@ impl LauncherApp {
                     quick_play_multiplayer: None,
                     launcher_name: "Void Launcher".into(),
                     launcher_version: env!("CARGO_PKG_VERSION").into(),
+                    skin_path: (account.kind == AccountKind::Offline)
+                        .then(|| account.skin_path.clone())
+                        .flatten(),
                 };
                 let game = services
                     .launch()
@@ -1243,14 +1251,33 @@ impl LauncherApp {
     fn add_offline_account(&mut self, cx: &mut Context<Self>) {
         let name = input_value(&self.inputs.offline_name, cx);
         match self.services.auth().login_offline(&name) {
-            Ok((record, session)) => {
+            Ok((mut record, session)) => {
+                let has_skin = self.pending_offline_skin.is_some();
+                if let Some(pending_skin) = self.pending_offline_skin.clone() {
+                    let destination = self.offline_skin_destination(&record.id);
+                    if let Err(error) = skin::prepare_offline_skin(&pending_skin, &destination) {
+                        self.set_notice(NoticeKind::Error, format!("离线皮肤准备失败：{error}"));
+                        cx.notify();
+                        return;
+                    }
+                    record.skin_path = Some(destination);
+                }
                 let id = record.id.clone();
                 self.accounts.upsert(record);
                 self.accounts.active_account_id = Some(id.clone());
                 self.sessions.insert(id, session);
+                self.pending_offline_skin = None;
                 match save_accounts(self.paths.accounts_file(), &self.accounts) {
                     Ok(()) => {
-                        self.set_notice(NoticeKind::Success, format!("离线账户 {name} 已添加"))
+                        let suffix = if has_skin {
+                            "，皮肤已绑定资源包"
+                        } else {
+                            ""
+                        };
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!("离线账户 {name} 已添加{suffix}"),
+                        )
                     }
                     Err(error) => {
                         self.set_notice(NoticeKind::Error, format!("账户保存失败：{error}"))
@@ -1260,6 +1287,79 @@ impl LauncherApp {
             Err(error) => self.set_notice(NoticeKind::Error, error.to_string()),
         }
         cx.notify();
+    }
+
+    fn handle_skin_file_picked(&mut self, account_id: Option<String>, source: PathBuf) {
+        let destination = self.offline_skin_destination(account_id.as_deref().unwrap_or("pending"));
+        if let Err(error) = skin::prepare_offline_skin(&source, &destination) {
+            self.set_notice(NoticeKind::Error, format!("皮肤设置失败：{error}"));
+            return;
+        }
+
+        let Some(account_id) = account_id else {
+            self.pending_offline_skin = Some(destination);
+            self.set_notice(
+                NoticeKind::Success,
+                "皮肤已准备，添加离线账户后会通过资源包生效",
+            );
+            return;
+        };
+        let Some(index) = self
+            .accounts
+            .accounts
+            .iter()
+            .position(|account| account.id == account_id)
+        else {
+            self.set_notice(NoticeKind::Error, "找不到要设置皮肤的离线账户");
+            return;
+        };
+        if self.accounts.accounts[index].kind != AccountKind::Offline {
+            self.set_notice(NoticeKind::Error, "只有离线账户支持本地皮肤设置");
+            return;
+        }
+        self.accounts.accounts[index].skin_path = Some(destination);
+        match save_accounts(self.paths.accounts_file(), &self.accounts) {
+            Ok(()) => self.set_notice(NoticeKind::Success, "离线皮肤已更新，启动时会同步资源包"),
+            Err(error) => self.set_notice(NoticeKind::Error, format!("皮肤保存失败：{error}")),
+        }
+    }
+
+    fn clear_offline_account_skin(&mut self, account_id: &str) {
+        let Some(index) = self
+            .accounts
+            .accounts
+            .iter()
+            .position(|account| account.id == account_id)
+        else {
+            self.set_notice(NoticeKind::Error, "找不到要清除皮肤的离线账户");
+            return;
+        };
+        if self.accounts.accounts[index].kind != AccountKind::Offline {
+            self.set_notice(NoticeKind::Error, "只有离线账户支持本地皮肤设置");
+            return;
+        }
+        self.accounts.accounts[index].skin_path = None;
+        match save_accounts(self.paths.accounts_file(), &self.accounts) {
+            Ok(()) => self.set_notice(NoticeKind::Success, "离线皮肤已清除，下次启动会移除资源包"),
+            Err(error) => self.set_notice(NoticeKind::Error, format!("皮肤状态保存失败：{error}")),
+        }
+    }
+
+    fn offline_skin_destination(&self, account_id: &str) -> PathBuf {
+        let safe_id = account_id
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        self.paths
+            .data_dir()
+            .join("skins")
+            .join(format!("{safe_id}-{}.png", Utc::now().timestamp_millis()))
     }
 
     fn start_yggdrasil_login(&mut self, cx: &mut Context<Self>) {
@@ -1862,6 +1962,23 @@ impl LauncherApp {
         cx.notify();
     }
 
+    fn pick_skin_file(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Some(path) = launcher_platform::pick_file_with_filter(
+                "选择 Minecraft 皮肤",
+                None,
+                "PNG 皮肤",
+                &["png"],
+            )
+            .await
+            {
+                let _ = tx.send(UiEvent::SkinFilePicked { account_id, path });
+            }
+        });
+        cx.notify();
+    }
+
     fn detect_java(&mut self, cx: &mut Context<Self>) {
         if self.java_scan_running {
             cx.notify();
@@ -1875,41 +1992,24 @@ impl LauncherApp {
         });
         cx.notify();
     }
-
-    fn refresh_selected_log(&mut self, cx: &mut Context<Self>) {
-        let Some(instance_id) = self.selected_instance_id.as_deref() else {
-            self.set_notice(NoticeKind::Info, "请先选择一个实例");
-            cx.notify();
-            return;
-        };
-        if let Some(view) = self.running.get(instance_id) {
-            match read_log_tail(&view.game.log_file, 24 * 1024) {
-                Ok(log) => {
-                    self.log_tail = log;
-                    self.set_notice(NoticeKind::Info, "日志已刷新");
-                }
-                Err(error) => self.set_notice(NoticeKind::Error, format!("日志读取失败：{error}")),
-            }
-        } else {
-            self.set_notice(NoticeKind::Info, "所选实例当前没有本次启动日志");
-        }
-        cx.notify();
-    }
 }
 
 impl LauncherApp {
-    fn card(cx: &Context<Self>) -> Div {
+    fn panel(cx: &Context<Self>) -> Div {
         let border = cx.theme().border;
         let popover = cx.theme().popover;
 
         div()
-            .w_full()
             .p_5()
             .gap_4()
             .rounded(px(14.))
             .border_1()
             .border_color(border)
             .bg(popover)
+    }
+
+    fn card(cx: &Context<Self>) -> Div {
+        Self::panel(cx).w_full()
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2242,8 +2342,6 @@ impl LauncherApp {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted;
         let primary = cx.theme().primary;
         let muted_fg = cx.theme().muted_foreground;
         let success = cx.theme().success;
@@ -2261,18 +2359,71 @@ impl LauncherApp {
         let selected_running = running == Some(GameStatus::Running);
         let has_account = active_account.is_some();
         let has_instance = selected.is_some();
-        let primary_label = if !has_account {
-            "添加账户"
+        let status = running.clone().map(|status| match status {
+            GameStatus::Running => ("运行中", success),
+            GameStatus::Exited { success: true, .. } => ("已正常退出", muted_fg),
+            GameStatus::Exited { success: false, .. } => ("异常退出", danger),
+            GameStatus::Failed(_) => ("启动失败", danger),
+        });
+        let can_launch = has_account && has_instance && !selected_running;
+        let status_text = if selected_running {
+            "游戏正在运行"
+        } else if !has_account {
+            "请先添加账户"
         } else if !has_instance {
-            "创建实例"
+            "请选择一个实例"
         } else {
-            "启动游戏"
+            "准备就绪"
         };
-        let title = selected
+
+        let launch_panel = Self::panel(cx)
+            .w_full()
+            .items_center()
+            .gap_4()
+            .p_6()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().w(px(24.)).h(px(3.)).rounded_full().bg(primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_bold()
+                                    .text_color(primary)
+                                    .child("VOID LAUNCHER"),
+                            ),
+                    )
+                    .when_some(status, |row, (text, color)| {
+                        row.child(status_badge(text, color))
+                    }),
+            )
+            .child(
+                Button::new("home-primary")
+                    .hero_action()
+                    .primary()
+                    .text_lg()
+                    .label("启动游戏")
+                    .disabled(!can_launch)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(id) = this.selected_instance_id.clone() {
+                            this.launch_instance(&id, cx);
+                        }
+                    })),
+            )
+            .child(div().text_sm().text_color(muted_fg).child(status_text));
+
+        let instance_title = selected
             .as_ref()
             .map(|instance| instance.name.clone())
-            .unwrap_or_else(|| "开始游戏".into());
-        let subtitle = selected
+            .unwrap_or_else(|| "未选择实例".into());
+        let instance_detail = selected
             .as_ref()
             .map(|instance| {
                 format!(
@@ -2281,218 +2432,104 @@ impl LauncherApp {
                     instance.loader.as_deref().unwrap_or("标准安装")
                 )
             })
-            .unwrap_or_else(|| {
-                if active_account.is_none() {
-                    "先添加账户，再创建一个 Minecraft 实例。".into()
-                } else {
-                    "账户已就绪，创建或导入一个实例即可开始。".into()
-                }
-            });
-        let status = running.clone().map(|status| match status {
-            GameStatus::Running => ("运行中", success),
-            GameStatus::Exited { success: true, .. } => ("已正常退出", muted_fg),
-            GameStatus::Exited { success: false, .. } => ("异常退出", danger),
-            GameStatus::Failed(_) => ("启动失败", danger),
-        });
-
-        let account_panel = v_flex()
+            .unwrap_or_else(|| "从本机扫描结果或托管实例中选择".into());
+        let instance_card = Self::panel(cx)
             .flex_1()
-            .min_w(px(230.))
-            .gap_1()
-            .p_3()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(border)
-            .bg(muted)
-            .child(div().text_xs().text_color(muted_fg).child("当前账户"))
+            .min_w(px(240.))
+            .min_h(px(132.))
             .child(
                 h_flex()
-                    .gap_2()
+                    .w_full()
+                    .justify_between()
                     .items_center()
-                    .flex_wrap()
+                    .gap_3()
+                    .child(div().text_xs().text_color(muted_fg).child("选择实例"))
                     .child(
-                        div().font_bold().child(
-                            active_account
-                                .as_ref()
-                                .map(|account| account.username.clone())
-                                .unwrap_or_else(|| "未登录".into()),
-                        ),
-                    )
-                    .when_some(active_account.as_ref(), |row, account| {
-                        let kind_color = match account.kind {
-                            AccountKind::Microsoft => primary,
-                            AccountKind::Offline => muted_fg,
-                            AccountKind::Yggdrasil => success,
-                        };
-                        row.child(status_badge(account_kind_label(account.kind), kind_color))
-                    }),
+                        Button::new("home-select-instance")
+                            .compact_action()
+                            .secondary()
+                            .label("选择实例")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Instances;
+                                this.notice = None;
+                                this.pending_account_removal = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_bold().child(instance_title))
+                    .child(div().text_xs().text_color(muted_fg).child(instance_detail)),
             );
 
-        let instance_panel = selected.as_ref().map(|instance| {
-            let mode = match instance.mode {
-                GameDirectoryMode::Isolated => "实例隔离",
-                GameDirectoryMode::Shared => "共享 .minecraft",
-            };
-            v_flex()
-                .flex_1()
-                .min_w(px(230.))
-                .gap_1()
-                .p_3()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(border)
-                .bg(muted)
-                .child(div().text_xs().text_color(muted_fg).child("游戏目录"))
-                .child(
-                    div()
-                        .font_bold()
-                        .min_w_0()
-                        .child(shorten_path(&instance.game_dir)),
-                )
-                .child(div().text_xs().text_color(muted_fg).child(format!(
-                    "{} · {}",
-                    if instance.source == InstanceSource::Local {
-                        "本机实例"
-                    } else {
-                        "托管实例"
-                    },
-                    mode
-                )))
-                .into_any_element()
-        });
-
-        let hero = Self::card(cx)
+        let account_name = active_account
+            .as_ref()
+            .map(|account| account.username.clone())
+            .unwrap_or_else(|| "未登录".into());
+        let account_detail = active_account
+            .as_ref()
+            .map(|account| account_kind_label(account.kind))
+            .unwrap_or("添加正版或离线账户");
+        let account_skin = active_account
+            .as_ref()
+            .and_then(|account| account.skin_path.as_deref());
+        let account_card = Self::panel(cx)
+            .flex_1()
+            .min_w(px(240.))
+            .min_h(px(132.))
             .child(
                 h_flex()
+                    .w_full()
                     .justify_between()
-                    .items_start()
-                    .gap_4()
-                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_xs().text_color(muted_fg).child("皮肤与名称"))
+                    .child(
+                        Button::new("home-account-settings")
+                            .compact_action()
+                            .secondary()
+                            .label("账户设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = Page::Accounts;
+                                this.notice = None;
+                                this.pending_account_removal = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(skin_avatar(account_skin, &account_name, 56., cx))
                     .child(
                         v_flex()
+                            .gap_1()
+                            .min_w_0()
                             .flex_1()
-                            .min_w(px(260.))
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(div().w(px(24.)).h(px(3.)).rounded_full().bg(primary))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_bold()
-                                            .text_color(primary)
-                                            .child("VOID LAUNCHER"),
-                                    ),
-                            )
-                            .child(div().text_2xl().font_bold().child(title))
-                            .child(div().text_sm().text_color(muted_fg).child(subtitle)),
-                    )
-                    .when_some(status, |row, (text, color)| {
-                        row.child(status_badge(text, color))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_stretch()
-                    .flex_wrap()
-                    .child(account_panel)
-                    .when_some(instance_panel, |row, panel| row.child(panel)),
-            )
-            .child(div().w_full().h(px(1.)).bg(border))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        Button::new("home-primary")
-                            .compact_action()
-                            .primary()
-                            .label(primary_label)
-                            .disabled(has_account && has_instance && selected_running)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.accounts.active().is_none() {
-                                    this.page = Page::Accounts;
-                                    this.notice = None;
-                                    this.pending_account_removal = None;
-                                    cx.notify();
-                                } else if let Some(id) = this.selected_instance_id.clone() {
-                                    this.launch_instance(&id, cx);
-                                } else {
-                                    this.page = Page::Instances;
-                                    this.notice = None;
-                                    this.pending_account_removal = None;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .when(selected_running, |row| {
-                        row.child(
-                            Button::new("home-stop")
-                                .compact_action()
-                                .danger()
-                                .label("停止游戏")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(id) = this.selected_instance_id.clone() {
-                                        this.stop_instance(&id, cx);
-                                    }
-                                })),
-                        )
-                    })
-                    .when(selected.is_some(), |row| {
-                        row.child(
-                            Button::new("home-refresh-log")
-                                .compact_action()
-                                .secondary()
-                                .label("刷新日志")
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.refresh_selected_log(cx)),
-                                ),
-                        )
-                    }),
+                            .child(div().text_lg().font_bold().child(account_name))
+                            .child(div().text_xs().text_color(muted_fg).child(account_detail)),
+                    ),
             );
 
-        let mut content = v_flex().w_full().gap_5().child(hero);
+        let medium_cards = h_flex()
+            .w_full()
+            .gap_4()
+            .items_stretch()
+            .flex_wrap()
+            .child(instance_card)
+            .child(account_card);
+
+        let mut content = v_flex()
+            .w_full()
+            .gap_5()
+            .child(launch_panel)
+            .child(medium_cards);
 
         if let Some(download_card) = self.render_download_card(cx) {
             content = content.child(download_card);
-        }
-
-        if !self.log_tail.is_empty() {
-            let log_card = Self::card(cx)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_4()
-                        .flex_wrap()
-                        .child(div().font_bold().child("最近启动日志"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child("仅展示当前启动的最后一段输出"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("home-log-scroll")
-                        .w_full()
-                        .h(px(220.))
-                        .overflow_y_scroll()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(muted)
-                        .p_3()
-                        .font_family("Consolas")
-                        .text_xs()
-                        .child(self.log_tail.clone()),
-                );
-            content = content.child(log_card);
         }
 
         v_flex()
@@ -3048,9 +3085,15 @@ impl LauncherApp {
             let rows = self.accounts.accounts.clone().into_iter().map(|account| {
                 let activate_id = account.id.clone();
                 let activate_button_id = account.id.clone();
+                let skin_id = account.id.clone();
+                let skin_button_id = account.id.clone();
+                let clear_skin_id = account.id.clone();
+                let clear_skin_button_id = account.id.clone();
                 let remove_id = account.id.clone();
                 let remove_button_id = account.id.clone();
                 let is_active = active_id.as_deref() == Some(account.id.as_str());
+                let is_offline = account.kind == AccountKind::Offline;
+                let has_skin = account.skin_path.is_some();
                 let confirming_removal = pending_removal.as_deref() == Some(account.id.as_str());
                 let kind_color = match account.kind {
                     AccountKind::Microsoft => primary,
@@ -3077,28 +3120,43 @@ impl LauncherApp {
                     .border_color(if is_active { primary } else { border })
                     .bg(muted)
                     .child(
-                        v_flex()
-                            .gap_2()
+                        h_flex()
+                            .gap_3()
+                            .items_center()
                             .flex_1()
                             .min_w(px(260.))
+                            .child(skin_avatar(
+                                account.skin_path.as_deref(),
+                                &account.username,
+                                40.,
+                                cx,
+                            ))
                             .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(div().font_bold().child(account.username.clone()))
-                                    .child(status_badge(
-                                        account_kind_label(account.kind),
-                                        kind_color,
-                                    ))
-                                    .when(is_active, |row| {
-                                        row.child(status_badge("当前账户", primary))
-                                    }),
-                            )
-                            .child(div().text_xs().text_color(muted_fg).child(format!(
-                                "UUID {} · {}",
-                                account.uuid,
-                                account.server_url.as_deref().unwrap_or("本地 / Microsoft")
-                            ))),
+                                v_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_3()
+                                            .items_center()
+                                            .child(
+                                                div().font_bold().child(account.username.clone()),
+                                            )
+                                            .child(status_badge(
+                                                account_kind_label(account.kind),
+                                                kind_color,
+                                            ))
+                                            .when(is_active, |row| {
+                                                row.child(status_badge("当前账户", primary))
+                                            }),
+                                    )
+                                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                                        "UUID {} · {}",
+                                        account.uuid,
+                                        account.server_url.as_deref().unwrap_or("本地 / Microsoft")
+                                    ))),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -3117,6 +3175,33 @@ impl LauncherApp {
                                         })),
                                 )
                             })
+                            .when(is_offline, |row| {
+                                row.child(
+                                    Button::new(format!("account-skin-{skin_button_id}"))
+                                        .compact_action()
+                                        .secondary()
+                                        .label("设置皮肤")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pick_skin_file(Some(skin_id.clone()), cx);
+                                        })),
+                                )
+                            })
+                            .when(is_offline && has_skin, |row| {
+                                row.child(
+                                    Button::new(format!(
+                                        "account-skin-clear-{clear_skin_button_id}"
+                                    ))
+                                    .inline_action()
+                                    .ghost()
+                                    .label("清除")
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.clear_offline_account_skin(&clear_skin_id);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
                             .when(confirming_removal, |row| {
                                 row.child(
                                     div().text_xs().text_color(danger).child("再次点击即移除"),
@@ -3130,11 +3215,71 @@ impl LauncherApp {
             page = page.child(v_flex().w_full().gap_4().children(rows));
         }
 
+        let pending_offline_skin = self.pending_offline_skin.clone();
+        let offline_input_name = input_value(&self.inputs.offline_name, cx);
+        let offline_avatar_name = if offline_input_name.is_empty() {
+            "Player"
+        } else {
+            offline_input_name.as_str()
+        };
+        let offline_skin_detail = pending_offline_skin
+            .as_ref()
+            .map(|_| "皮肤已准备 · 启动时通过本地资源包应用".to_owned())
+            .unwrap_or_else(|| {
+                "选择 64×64 或 64×32 PNG 皮肤；启动时通过资源包应用，不上传文件".into()
+            });
         let offline = Self::card(cx)
             .child(div().font_bold().child("离线账户"))
             .child(div().text_sm().text_color(muted_fg).child(
                 "离线 UUID 使用 Java 的 OfflinePlayer 算法生成；适合本地测试，不提供正版所有权验证。",
             ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .items_center()
+                    .flex_wrap()
+                    .child(skin_avatar(
+                        pending_offline_skin.as_deref(),
+                        offline_avatar_name,
+                        52.,
+                        cx,
+                    ))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .min_w(px(220.))
+                            .flex_1()
+                            .child(div().text_sm().font_bold().child("离线皮肤"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(offline_skin_detail),
+                            ),
+                    )
+                    .child(
+                        Button::new("account-skin-pick")
+                            .toolbar_action()
+                            .secondary()
+                            .label("选择皮肤")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_skin_file(None, cx);
+                            })),
+                    )
+                    .when(pending_offline_skin.is_some(), |row| {
+                        row.child(
+                            Button::new("account-skin-clear-pending")
+                                .inline_toolbar_action()
+                                .ghost()
+                                .label("清除")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_offline_skin = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .child(
                 h_flex().gap_4().items_end().flex_wrap()
                     .child(labeled_input("玩家名", &self.inputs.offline_name, 240.))
@@ -3973,6 +4118,32 @@ fn labeled_password_input(
         .gap_2()
         .child(div().text_xs().child(label))
         .child(Input::new(input).aria_label(label).mask_toggle())
+        .into_any_element()
+}
+
+fn skin_avatar(
+    skin_path: Option<&Path>,
+    fallback_name: &str,
+    size: f32,
+    cx: &Context<LauncherApp>,
+) -> AnyElement {
+    if let Some(avatar_path) = skin_path
+        .map(skin::avatar_preview_path)
+        .filter(|path| path.is_file())
+    {
+        return div()
+            .size(px(size))
+            .flex_shrink_0()
+            .rounded(px(12.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(img(avatar_path).size_full())
+            .into_any_element();
+    }
+    Avatar::new()
+        .name(fallback_name.to_owned())
+        .with_size(px(size))
         .into_any_element()
 }
 

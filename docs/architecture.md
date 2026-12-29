@@ -24,6 +24,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 目标平台：Windows、macOS、Linux。
 - 版本：正式版 + 快照版；`old_beta` / `old_alpha` 后续扩展。
 - 认证：Microsoft 正版、用户可见离线账户、Yggdrasil / authlib-injector。
+- 离线皮肤：仅支持离线账户的 64×64 / 64×32 PNG；启动器保存规范化皮肤并生成头像预览，启动时在实例目录生成 `void-launcher-skin.zip`，原子更新 `options.txt` 的 `resourcePacks` 与 `incompatibleResourcePacks`，切回在线账户或清除皮肤时移除启动器自有条目。
 - 目录：用户可选择“实例隔离 + 全局缓存”或共享 `.minecraft`；切换目录或手动重扫时读取 `versions/<版本>/<版本>.json`，导入本机已有实例并保留用户修改的内存、Java 与 JVM 参数。
 - 下载：文件级并行；文件 `>= 16 MiB` 时尝试 `8 MiB` 分片，单文件最多 `4` 并发，全局默认 `8` 连接；服务端不支持 Range 时降级单流。
 - 下载源：元数据只信官方；镜像只重写具有可信哈希的文件；回退官方源必须显式告警，禁止静默切换。

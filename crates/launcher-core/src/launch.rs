@@ -17,6 +17,7 @@ use crate::install::{
 };
 use crate::model::*;
 use crate::rules::{RuleContext, default_features};
+use crate::skin::sync_skin_resource_pack;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchOptions {
@@ -29,6 +30,8 @@ pub struct LaunchOptions {
     pub quick_play_multiplayer: Option<String>,
     pub launcher_name: String,
     pub launcher_version: String,
+    #[serde(default)]
+    pub skin_path: Option<PathBuf>,
 }
 
 impl Default for LaunchOptions {
@@ -43,6 +46,7 @@ impl Default for LaunchOptions {
             quick_play_multiplayer: None,
             launcher_name: "Void Launcher".into(),
             launcher_version: env!("CARGO_PKG_VERSION").into(),
+            skin_path: None,
         }
     }
 }
@@ -181,6 +185,11 @@ impl LaunchService {
             launcher_platform::InstanceLockError::Io { source, .. } => CoreError::Io(source),
         })?;
 
+        sync_skin_resource_pack(
+            layout.game_dir(),
+            &metadata.id,
+            options.skin_path.as_deref(),
+        )?;
         resolve_authlib_injector(layout, session, authlib_injector)?;
         let java = self
             .resolve_java(options, managed_java, metadata.required_java_major())

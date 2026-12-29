@@ -31,6 +31,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 设置页提供 Java 运行环境配置：可填写 Java 主目录或可执行文件、原生文件选择、自动检测系统 Java，并可对全部本地固定磁盘进行带进度和取消的全盘扫描；留空时按版本要求使用 Mojang Runtime 或自动发现系统 Java，需要 Java 17 的版本在没有 Java 17 时自动回退 Java 21，本机已有实例同样继承该全局设置。
 - 设置页支持下载 Java 8 / 17 / 21 / 25，下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试，任何回退都必须显式提示并记录，禁止静默切换。
 - 账户体系同时支持 Microsoft 正版、用户可见离线账户和 Yggdrasil / authlib-injector。
+- 主页只保留三个核心区：最大号“启动游戏”、当前实例选择、当前角色的皮肤头像与名称；下载进度等临时状态只在任务进行时出现。
 - Microsoft 登录由系统浏览器完成；Azure 公共客户端 ID 由部署者或用户提供，启动器不内置第三方客户端 ID。
 - 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
 - 镜像下载失败后切换 Mojang 官方源时，界面必须明确提示并记录在任务信息中，禁止静默回退。
@@ -46,6 +47,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现、用户手动指定 Java、全盘扫描 Java，以及按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载并安装 JDK。
 - 令牌写入系统凭据库；凭据库不可用时只保留当前会话，不写明文。
 - 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
+- 离线账户支持设置玩家名与 64×64 / 64×32 PNG 皮肤；启动时生成并启用启动器拥有的本地资源包，不上传皮肤文件，切换账户或清除皮肤时移除该资源包条目。
 - 支持扫描并导入所选根目录下的本机已有版本；兼容 HMCL/PCL 常见的 `<版本>-natives` 目录，缺失 natives 时从现有依赖库安全解压，不改写版本 JSON 或已有存档。
 - 支持实例隔离、共享 `.minecraft`、多实例进程监督和日志捕获。
 - 日志和错误信息必须对访问令牌脱敏。

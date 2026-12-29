@@ -118,6 +118,8 @@ pub struct AccountRecord {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub skin_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +359,7 @@ mod tests {
             server_name: None,
             created_at: Utc::now(),
             last_used_at: None,
+            skin_path: None,
         };
         accounts.upsert(account);
         assert!(accounts.set_active("one"));
