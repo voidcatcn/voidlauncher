@@ -2538,7 +2538,7 @@ impl LauncherApp {
             h_flex()
                 .id("home-favorite-scroll")
                 .w_full()
-                .gap_3()
+                .gap_4()
                 .overflow_x_scroll()
                 .children(favorite_instances.into_iter().map(|instance| {
                     let option_id = instance.id.clone();
@@ -2637,6 +2637,7 @@ impl LauncherApp {
             }));
         let controls = v_flex()
             .relative()
+            .w_full()
             .items_center()
             .gap(px(32.))
             .child(instance_panel)
