@@ -2057,7 +2057,7 @@ impl LauncherApp {
                 }))
         };
 
-        Sidebar::new("void-launcher-sidebar")
+        let sidebar = Sidebar::new("void-launcher-sidebar")
             .collapsible(SidebarCollapsible::None)
             .w(px(236.))
             .h_full()
@@ -2117,6 +2117,17 @@ impl LauncherApp {
                                 .child(download_text),
                         ),
                 ),
+            );
+        div()
+            .relative()
+            .w(px(236.))
+            .h_full()
+            .flex_shrink_0()
+            .child(sidebar)
+            .with_animation(
+                "sidebar-enter",
+                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta).top(px((1.0 - delta) * 8.)),
             )
             .into_any_element()
     }
@@ -2141,9 +2152,15 @@ impl LauncherApp {
             .border_color(border)
             .child(
                 v_flex()
+                    .relative()
                     .gap_1()
                     .child(div().text_xl().font_bold().child(title))
-                    .child(div().text_xs().text_color(muted_fg).child(platform_text)),
+                    .child(div().text_xs().text_color(muted_fg).child(platform_text))
+                    .with_animation(
+                        format!("header-{title}"),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |this, delta| this.opacity(delta).top(px((1.0 - delta) * 4.)),
+                    ),
             )
             .child(
                 h_flex()
@@ -2185,6 +2202,7 @@ impl LauncherApp {
         };
         Some(
             div()
+                .relative()
                 .mx_6()
                 .mt_4()
                 .px_4()
@@ -2208,7 +2226,7 @@ impl LauncherApp {
                 .with_animation(
                     format!("notice-{}", truncate_chars(&notice.text, 24)),
                     Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                    |this, delta| this.opacity(delta),
+                    |this, delta| this.opacity(delta).top(px((1.0 - delta) * 6.)),
                 )
                 .into_any_element(),
         )
@@ -2334,11 +2352,20 @@ impl LauncherApp {
                 ),
             );
         }
-        Some(card.into_any_element())
+        Some(
+            card.relative()
+                .with_animation(
+                    "download-card",
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    |this, delta| this.opacity(delta).top(px((1.0 - delta) * 8.)),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let page_key = self.page.title();
+        let is_home = self.page == Page::Home;
         let page = match self.page {
             Page::Home => self.render_home(cx),
             Page::Instances => self.render_instances(cx),
@@ -2348,11 +2375,20 @@ impl LauncherApp {
         };
         div()
             .size_full()
+            .relative()
             .child(page)
             .with_animation(
                 format!("page-{page_key}"),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |this, delta| this.opacity(delta),
+                Animation::new(Duration::from_millis(if is_home { 160 } else { 220 }))
+                    .with_easing(ease_out_quint()),
+                move |this, delta| {
+                    let this = this.opacity(delta);
+                    if is_home {
+                        this
+                    } else {
+                        this.top(px((1.0 - delta) * 8.))
+                    }
+                },
             )
             .into_any_element()
     }
@@ -2638,7 +2674,9 @@ impl LauncherApp {
         if let Some(download_card) = download_card {
             page = page.child(download_card);
         }
-        page = page.child(local_card).child(form);
+        page = page
+            .child(reveal("instances-local-card", 40, local_card))
+            .child(reveal("instances-form-card", 70, form));
 
         if self.versions_loaded {
             let latest: Vec<VersionSummary> = self
@@ -2688,17 +2726,21 @@ impl LauncherApp {
                                 })),
                         )
                 }));
-            page = page.child(
+            page = page.child(reveal(
+                "instances-recent-versions",
+                100,
                 Self::card(cx)
                     .child(div().text_lg().font_bold().child("最近正式版"))
                     .child(choices),
-            );
+            ));
         }
 
         if self.instances.instances.is_empty() {
             page = page.child(
-                Self::card(cx)
-                    .child(
+                reveal(
+                    "instances-empty",
+                    100,
+                    Self::card(cx).child(
                         v_flex()
                             .gap_1()
                             .child(div().text_lg().font_bold().child("还没有实例"))
@@ -2706,12 +2748,13 @@ impl LauncherApp {
                                 "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
                             )),
                     ),
+                ),
             );
         }
 
         let instances = self.instances.instances.clone();
-        for instance in instances {
-            let _id = instance.id.clone();
+        for (index, instance) in instances.into_iter().enumerate() {
+            let row_id = instance.id.clone();
             let is_local = instance.source == InstanceSource::Local;
             let selected = self.selected_instance_id.as_deref() == Some(instance.id.as_str());
             let status = self
@@ -2857,7 +2900,11 @@ impl LauncherApp {
                                     ),
                             ),
                     );
-            page = page.child(row);
+            page = page.child(reveal(
+                format!("instance-row-{row_id}"),
+                100 + (index as u64 * 25).min(120),
+                row,
+            ));
         }
 
         v_flex()
@@ -2959,29 +3006,36 @@ impl LauncherApp {
                 ),
         );
 
-        let mut page = v_flex().w_full().gap_5().child(header);
+        let mut page = v_flex()
+            .w_full()
+            .gap_5()
+            .child(reveal("versions-header", 0, header));
         if !self.versions_loaded {
             page = page.child(
-                Self::card(cx)
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_lg().font_bold().child("尚未载入版本列表"))
-                            .child(div().text_sm().text_color(muted_fg).child(
-                                "点击右上角“刷新版本”从 Mojang 获取清单；成功后缓存到本地，断网时继续使用缓存。",
-                            )),
-                    )
-                    .child(
-                        h_flex().pt_1().child(
-                            Button::new("versions-inline-refresh").toolbar_action()
-                                .primary()
-                                .label("载入版本列表")
-                                .disabled(self.versions_loading)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_versions(cx);
-                                })),
+                reveal(
+                    "versions-not-loaded",
+                    40,
+                    Self::card(cx)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_lg().font_bold().child("尚未载入版本列表"))
+                                .child(div().text_sm().text_color(muted_fg).child(
+                                    "点击右上角“刷新版本”从 Mojang 获取清单；成功后缓存到本地，断网时继续使用缓存。",
+                                )),
+                        )
+                        .child(
+                            h_flex().pt_1().child(
+                                Button::new("versions-inline-refresh").toolbar_action()
+                                    .primary()
+                                    .label("载入版本列表")
+                                    .disabled(self.versions_loading)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_versions(cx);
+                                    })),
+                            ),
                         ),
-                    ),
+                ),
             );
         } else if filtered.is_empty() {
             let empty_title = if query_active {
@@ -2997,14 +3051,16 @@ impl LauncherApp {
             } else {
                 "当前筛选条件下没有版本。".into()
             };
-            page = page.child(
+            page = page.child(reveal(
+                "versions-empty",
+                40,
                 Self::card(cx).child(
                     v_flex()
                         .gap_1()
                         .child(div().text_lg().font_bold().child(empty_title))
                         .child(div().text_sm().text_color(muted_fg).child(empty_message)),
                 ),
-            );
+            ));
         } else {
             let rows = filtered.into_iter().map(|version| {
                 let id = version.id.clone();
@@ -3065,7 +3121,11 @@ impl LauncherApp {
                             })),
                     )
             });
-            page = page.child(v_flex().w_full().gap_4().children(rows));
+            page = page.child(reveal(
+                "versions-list",
+                40,
+                v_flex().w_full().gap_4().children(rows),
+            ));
         }
 
         v_flex()
@@ -3096,7 +3156,9 @@ impl LauncherApp {
         );
 
         if self.accounts.accounts.is_empty() {
-            page = page.child(
+            page = page.child(reveal(
+                "accounts-empty",
+                40,
                 Self::card(cx).child(
                     v_flex()
                         .gap_1()
@@ -3108,145 +3170,168 @@ impl LauncherApp {
                                 .child("请在下方添加 Microsoft、离线或 Yggdrasil 账户。"),
                         ),
                 ),
-            );
+            ));
         } else {
             let active_id = self.accounts.active_account_id.clone();
             let pending_removal = self.pending_account_removal.clone();
-            let rows = self.accounts.accounts.clone().into_iter().map(|account| {
-                let activate_id = account.id.clone();
-                let activate_button_id = account.id.clone();
-                let skin_id = account.id.clone();
-                let skin_button_id = account.id.clone();
-                let clear_skin_id = account.id.clone();
-                let clear_skin_button_id = account.id.clone();
-                let remove_id = account.id.clone();
-                let remove_button_id = account.id.clone();
-                let is_active = active_id.as_deref() == Some(account.id.as_str());
-                let is_offline = account.kind == AccountKind::Offline;
-                let has_skin = account.skin_path.is_some();
-                let confirming_removal = pending_removal.as_deref() == Some(account.id.as_str());
-                let kind_color = match account.kind {
-                    AccountKind::Microsoft => primary,
-                    AccountKind::Offline => muted_fg,
-                    AccountKind::Yggdrasil => success,
-                };
-                let remove_button = Button::new(format!("account-remove-{remove_button_id}"))
-                    .compact_action()
-                    .label("移除");
-                let remove_button = if confirming_removal {
-                    remove_button.danger()
-                } else {
-                    remove_button.ghost()
-                };
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .flex_wrap()
-                    .p_4()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(if is_active { primary } else { border })
-                    .bg(if is_active {
-                        primary.opacity(0.08)
-                    } else {
-                        muted
-                    })
-                    .child(
-                        h_flex()
-                            .gap_3()
+            let rows =
+                self.accounts
+                    .accounts
+                    .clone()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, account)| {
+                        let row_key = account.id.clone();
+                        let activate_id = account.id.clone();
+                        let activate_button_id = account.id.clone();
+                        let skin_id = account.id.clone();
+                        let skin_button_id = account.id.clone();
+                        let clear_skin_id = account.id.clone();
+                        let clear_skin_button_id = account.id.clone();
+                        let remove_id = account.id.clone();
+                        let remove_button_id = account.id.clone();
+                        let is_active = active_id.as_deref() == Some(account.id.as_str());
+                        let is_offline = account.kind == AccountKind::Offline;
+                        let has_skin = account.skin_path.is_some();
+                        let confirming_removal =
+                            pending_removal.as_deref() == Some(account.id.as_str());
+                        let kind_color = match account.kind {
+                            AccountKind::Microsoft => primary,
+                            AccountKind::Offline => muted_fg,
+                            AccountKind::Yggdrasil => success,
+                        };
+                        let remove_button =
+                            Button::new(format!("account-remove-{remove_button_id}"))
+                                .compact_action()
+                                .label("移除");
+                        let remove_button = if confirming_removal {
+                            remove_button.danger()
+                        } else {
+                            remove_button.ghost()
+                        };
+                        let row = h_flex()
+                            .w_full()
                             .items_center()
-                            .flex_1()
-                            .min_w(px(260.))
-                            .child(skin_avatar(
-                                account.skin_path.as_deref(),
-                                &account.username,
-                                40.,
-                                10.,
-                                cx,
-                            ))
+                            .justify_between()
+                            .gap_4()
+                            .flex_wrap()
+                            .p_4()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(if is_active { primary } else { border })
+                            .bg(if is_active {
+                                primary.opacity(0.08)
+                            } else {
+                                muted
+                            })
                             .child(
-                                v_flex()
-                                    .gap_2()
-                                    .min_w_0()
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
                                     .flex_1()
+                                    .min_w(px(260.))
+                                    .child(skin_avatar(
+                                        account.skin_path.as_deref(),
+                                        &account.username,
+                                        40.,
+                                        10.,
+                                        cx,
+                                    ))
                                     .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
+                                        v_flex()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .flex_1()
                                             .child(
-                                                div().font_bold().child(account.username.clone()),
+                                                h_flex()
+                                                    .gap_3()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .font_bold()
+                                                            .child(account.username.clone()),
+                                                    )
+                                                    .child(status_badge(
+                                                        account_kind_label(account.kind),
+                                                        kind_color,
+                                                    ))
+                                                    .when(is_active, |row| {
+                                                        row.child(status_badge("当前账户", primary))
+                                                    }),
                                             )
-                                            .child(status_badge(
-                                                account_kind_label(account.kind),
-                                                kind_color,
-                                            ))
-                                            .when(is_active, |row| {
-                                                row.child(status_badge("当前账户", primary))
-                                            }),
-                                    )
-                                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                                            .child(div().text_xs().text_color(muted_fg).child(
+                                                format!(
                                         "UUID {} · {}",
                                         account.uuid,
                                         account.server_url.as_deref().unwrap_or("本地 / Microsoft")
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .items_center()
-                            .justify_end()
-                            .flex_wrap()
-                            .when(!is_active, |row| {
-                                row.child(
-                                    Button::new(format!("account-activate-{activate_button_id}"))
-                                        .compact_action()
-                                        .secondary()
-                                        .label("设为当前")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.activate_account(&activate_id, cx);
-                                        })),
-                                )
-                            })
-                            .when(is_offline, |row| {
-                                row.child(
-                                    Button::new(format!("account-skin-{skin_button_id}"))
-                                        .compact_action()
-                                        .secondary()
-                                        .label("设置皮肤")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pick_skin_file(Some(skin_id.clone()), cx);
-                                        })),
-                                )
-                            })
-                            .when(is_offline && has_skin, |row| {
-                                row.child(
-                                    Button::new(format!(
-                                        "account-skin-clear-{clear_skin_button_id}"
-                                    ))
-                                    .inline_action()
-                                    .ghost()
-                                    .label("清除")
-                                    .on_click(cx.listener(
+                                    ),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .items_center()
+                                    .justify_end()
+                                    .flex_wrap()
+                                    .when(!is_active, |row| {
+                                        row.child(
+                                            Button::new(format!(
+                                                "account-activate-{activate_button_id}"
+                                            ))
+                                            .compact_action()
+                                            .secondary()
+                                            .label("设为当前")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.activate_account(&activate_id, cx);
+                                            })),
+                                        )
+                                    })
+                                    .when(is_offline, |row| {
+                                        row.child(
+                                            Button::new(format!("account-skin-{skin_button_id}"))
+                                                .compact_action()
+                                                .secondary()
+                                                .label("设置皮肤")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pick_skin_file(Some(skin_id.clone()), cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_offline && has_skin, |row| {
+                                        row.child(
+                                            Button::new(format!(
+                                                "account-skin-clear-{clear_skin_button_id}"
+                                            ))
+                                            .inline_action()
+                                            .ghost()
+                                            .label("清除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.clear_offline_account_skin(&clear_skin_id);
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
+                                    .when(confirming_removal, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(danger)
+                                                .child("再次点击即移除"),
+                                        )
+                                    })
+                                    .child(remove_button.on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.clear_offline_account_skin(&clear_skin_id);
-                                            cx.notify();
+                                            this.remove_account(&remove_id, cx);
                                         },
-                                    )),
-                                )
-                            })
-                            .when(confirming_removal, |row| {
-                                row.child(
-                                    div().text_xs().text_color(danger).child("再次点击即移除"),
-                                )
-                            })
-                            .child(remove_button.on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_account(&remove_id, cx);
-                            }))),
-                    )
-            });
+                                    ))),
+                            );
+                        reveal(
+                            format!("account-row-{row_key}"),
+                            (index as u64 * 25).min(120),
+                            row,
+                        )
+                    });
             page = page.child(v_flex().w_full().gap_4().children(rows));
         }
 
@@ -3424,7 +3509,10 @@ impl LauncherApp {
                     ),
             );
 
-        page = page.child(offline).child(yggdrasil).child(microsoft);
+        page = page
+            .child(reveal("account-offline-card", 60, offline))
+            .child(reveal("account-yggdrasil-card", 80, yggdrasil))
+            .child(reveal("account-microsoft-card", 100, microsoft));
 
         v_flex()
             .id("accounts-scroll")
@@ -3864,7 +3952,9 @@ impl LauncherApp {
                             }),
                     )
                     .child(java_hint)
-                    .when_some(full_disk_progress, |column, progress| column.child(progress))
+                    .when_some(full_disk_progress, |column, progress| {
+                        column.child(reveal("java-disk-scan-progress", 0, progress))
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -3898,8 +3988,10 @@ impl LauncherApp {
                     )),
             )
             .child(java_download_controls)
-            .when_some(java_download_panel, |card, panel| card.child(panel))
-            .child(detected_java);
+            .when_some(java_download_panel, |card, panel| {
+                card.child(reveal("java-download-panel", 0, panel))
+            })
+            .child(reveal("detected-java-list", 40, detected_java));
 
         let info_card = Self::card(cx)
             .child(div().text_lg().font_bold().child("运行信息"))
@@ -3957,9 +4049,9 @@ impl LauncherApp {
                 v_flex()
                     .w_full()
                     .gap_5()
-                    .child(settings_card)
-                    .child(java_tools_card)
-                    .child(info_card),
+                    .child(reveal("settings-main-card", 0, settings_card))
+                    .child(reveal("settings-java-card", 40, java_tools_card))
+                    .child(reveal("settings-info-card", 80, info_card)),
             )
             .into_any_element()
     }
@@ -4119,6 +4211,11 @@ impl LauncherApp {
                         ),
                 ),
         );
+        let card = card.relative().with_animation(
+            "onboarding-card",
+            Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+            |this, delta| this.opacity(delta).top(px((1.0 - delta) * 10.)),
+        );
 
         v_flex()
             .size_full()
@@ -4216,6 +4313,33 @@ fn skin_avatar(
         .font_bold()
         .text_color(cx.theme().foreground)
         .child(initial)
+        .into_any_element()
+}
+
+fn reveal(
+    id: impl Into<ElementId>,
+    delay_ms: u64,
+    element: impl IntoElement + 'static,
+) -> AnyElement {
+    const TOTAL_MS: u64 = 260;
+    let delay_ratio = delay_ms.min(160) as f32 / TOTAL_MS as f32;
+    let easing = move |delta: f32| {
+        if delta <= delay_ratio {
+            0.0
+        } else {
+            let value = ((delta - delay_ratio) / (1.0 - delay_ratio)).clamp(0.0, 1.0);
+            1.0 - (1.0 - value).powi(5)
+        }
+    };
+    div()
+        .relative()
+        .w_full()
+        .child(element)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(TOTAL_MS)).with_easing(easing),
+            |this, delta| this.opacity(delta).top(px((1.0 - delta) * 10.)),
+        )
         .into_any_element()
 }
 
