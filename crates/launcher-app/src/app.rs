@@ -2049,7 +2049,7 @@ impl LauncherApp {
         let border = cx.theme().border;
         let popover = cx.theme().popover;
 
-        div()
+        v_flex()
             .p_5()
             .gap_5()
             .rounded(px(14.))
