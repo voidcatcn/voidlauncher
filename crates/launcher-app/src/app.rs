@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::{Radio, RadioGroup};
@@ -111,7 +110,7 @@ trait AppButtonSize {
 
 impl AppButtonSize for Button {
     fn hero_action(self) -> Self {
-        self.h(px(50.)).w(px(240.))
+        self.h(px(56.)).w(px(224.))
     }
 
     fn header_action(self) -> Self {
@@ -760,32 +759,32 @@ fn brand_color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-fn apply_light_brand_palette(theme: &mut Theme) {
-    theme.background = brand_color(0xF2F6F5);
-    theme.foreground = brand_color(0x111A18);
-    theme.popover = brand_color(0xFFFFFF);
+fn apply_light_md3_palette(theme: &mut Theme) {
+    theme.background = brand_color(0xFEF7FF);
+    theme.foreground = brand_color(0x1D1B20);
+    theme.popover = brand_color(0xF7F2FA);
     theme.popover_foreground = theme.foreground;
-    theme.muted = brand_color(0xE9F0EE);
-    theme.muted_foreground = brand_color(0x5C6D68);
-    theme.border = brand_color(0xD4DFDB);
-    theme.input = brand_color(0xE5EEEA);
-    theme.ring = brand_color(0x139B8E);
-    theme.selection = brand_color(0xB7E2DA);
-    theme.progress_bar = brand_color(0x0D7C72);
+    theme.muted = brand_color(0xF3EDF7);
+    theme.muted_foreground = brand_color(0x49454F);
+    theme.border = brand_color(0xCAC4D0);
+    theme.input = brand_color(0xE7E0EC);
+    theme.ring = brand_color(0x6750A4);
+    theme.selection = brand_color(0xEADDFF);
+    theme.progress_bar = brand_color(0x6750A4);
 
-    theme.primary = brand_color(0x0D7C72);
-    theme.primary_hover = brand_color(0x0B6B62);
-    theme.primary_active = brand_color(0x095A53);
+    theme.primary = brand_color(0x6750A4);
+    theme.primary_hover = brand_color(0x7761B2);
+    theme.primary_active = brand_color(0x5B468E);
     theme.primary_foreground = brand_color(0xFFFFFF);
     theme.button_primary = theme.primary;
     theme.button_primary_hover = theme.primary_hover;
     theme.button_primary_active = theme.primary_active;
     theme.button_primary_foreground = theme.primary_foreground;
 
-    theme.secondary = brand_color(0xE4EEEB);
-    theme.secondary_hover = brand_color(0xD7E7E2);
-    theme.secondary_active = brand_color(0xC7DDD6);
-    theme.secondary_foreground = brand_color(0x16231F);
+    theme.secondary = brand_color(0xE8DEF8);
+    theme.secondary_hover = brand_color(0xDED2F2);
+    theme.secondary_active = brand_color(0xD2C3E8);
+    theme.secondary_foreground = brand_color(0x1D192B);
     theme.button = theme.secondary;
     theme.button_hover = theme.secondary_hover;
     theme.button_active = theme.secondary_active;
@@ -795,72 +794,72 @@ fn apply_light_brand_palette(theme: &mut Theme) {
     theme.button_secondary_active = theme.secondary_active;
     theme.button_secondary_foreground = theme.secondary_foreground;
 
-    theme.accent = brand_color(0xD3ECE6);
-    theme.accent_foreground = brand_color(0x0A3C37);
-    theme.list_hover = brand_color(0xE6F2EF);
-    theme.list_active = brand_color(0xD9EEE9);
+    theme.accent = brand_color(0xE8DEF8);
+    theme.accent_foreground = brand_color(0x1D192B);
+    theme.list_hover = brand_color(0xF3EDF7);
+    theme.list_active = brand_color(0xEADDFF);
 
-    theme.sidebar = brand_color(0x11201D);
-    theme.sidebar_foreground = brand_color(0xE3EFEB);
-    theme.sidebar_border = brand_color(0x223530);
-    theme.sidebar_accent = brand_color(0x173D36);
-    theme.sidebar_accent_foreground = brand_color(0xF0FCF9);
-    theme.sidebar_primary = brand_color(0x17A394);
-    theme.sidebar_primary_foreground = brand_color(0x061310);
+    theme.sidebar = brand_color(0xF3EDF7);
+    theme.sidebar_foreground = brand_color(0x1D1B20);
+    theme.sidebar_border = brand_color(0xCAC4D0);
+    theme.sidebar_accent = brand_color(0xE8DEF8);
+    theme.sidebar_accent_foreground = brand_color(0x1D192B);
+    theme.sidebar_primary = brand_color(0x6750A4);
+    theme.sidebar_primary_foreground = brand_color(0xFFFFFF);
 
-    theme.success = brand_color(0x14865B);
-    theme.success_hover = brand_color(0x11744E);
-    theme.success_active = brand_color(0x0D6141);
-    theme.success_foreground = theme.primary_foreground;
+    theme.success = brand_color(0x386A20);
+    theme.success_hover = brand_color(0x2F5A1B);
+    theme.success_active = brand_color(0x254815);
+    theme.success_foreground = brand_color(0xFFFFFF);
     theme.button_success = theme.success;
     theme.button_success_hover = theme.success_hover;
     theme.button_success_active = theme.success_active;
     theme.button_success_foreground = theme.success_foreground;
 
-    theme.danger = brand_color(0xC74747);
-    theme.danger_hover = brand_color(0xB13A3A);
-    theme.danger_active = brand_color(0x962F2F);
-    theme.danger_foreground = theme.primary_foreground;
+    theme.danger = brand_color(0xB3261E);
+    theme.danger_hover = brand_color(0x9A1F18);
+    theme.danger_active = brand_color(0x7F1913);
+    theme.danger_foreground = brand_color(0xFFFFFF);
     theme.button_danger = theme.danger;
     theme.button_danger_hover = theme.danger_hover;
     theme.button_danger_active = theme.danger_active;
     theme.button_danger_foreground = theme.danger_foreground;
 
-    theme.warning = brand_color(0x9A640E);
-    theme.warning_foreground = theme.primary_foreground;
+    theme.warning = brand_color(0x7D5700);
+    theme.warning_foreground = brand_color(0xFFFFFF);
     theme.scrollbar = theme.background;
-    theme.scrollbar_thumb = brand_color(0xB8C9C4);
-    theme.scrollbar_thumb_hover = brand_color(0x9BB2AC);
+    theme.scrollbar_thumb = brand_color(0xCAC4D0);
+    theme.scrollbar_thumb_hover = brand_color(0x938F99);
     theme.switch = theme.primary;
-    theme.switch_thumb = theme.popover;
+    theme.switch_thumb = brand_color(0xFFFFFF);
 }
 
-fn apply_dark_brand_palette(theme: &mut Theme) {
-    theme.background = brand_color(0x0A1110);
-    theme.foreground = brand_color(0xEFF6F3);
-    theme.popover = brand_color(0x111B19);
+fn apply_dark_md3_palette(theme: &mut Theme) {
+    theme.background = brand_color(0x141218);
+    theme.foreground = brand_color(0xE6E0E9);
+    theme.popover = brand_color(0x211F26);
     theme.popover_foreground = theme.foreground;
-    theme.muted = brand_color(0x16231F);
-    theme.muted_foreground = brand_color(0x90A7A1);
-    theme.border = brand_color(0x253A34);
-    theme.input = brand_color(0x1C2D28);
-    theme.ring = brand_color(0x37D4C0);
-    theme.selection = brand_color(0x1F5B52);
-    theme.progress_bar = brand_color(0x27B7A7);
+    theme.muted = brand_color(0x2B2930);
+    theme.muted_foreground = brand_color(0xCAC4D0);
+    theme.border = brand_color(0x49454F);
+    theme.input = brand_color(0x49454F);
+    theme.ring = brand_color(0xD0BCFF);
+    theme.selection = brand_color(0x4F378B);
+    theme.progress_bar = brand_color(0xD0BCFF);
 
-    theme.primary = brand_color(0x27B7A7);
-    theme.primary_hover = brand_color(0x31C9B8);
-    theme.primary_active = brand_color(0x1F9F91);
-    theme.primary_foreground = brand_color(0x051310);
+    theme.primary = brand_color(0xD0BCFF);
+    theme.primary_hover = brand_color(0xDCCBFF);
+    theme.primary_active = brand_color(0xC4AEF5);
+    theme.primary_foreground = brand_color(0x381E72);
     theme.button_primary = theme.primary;
     theme.button_primary_hover = theme.primary_hover;
     theme.button_primary_active = theme.primary_active;
     theme.button_primary_foreground = theme.primary_foreground;
 
-    theme.secondary = brand_color(0x182923);
-    theme.secondary_hover = brand_color(0x21372F);
-    theme.secondary_active = brand_color(0x29453C);
-    theme.secondary_foreground = brand_color(0xE3F0EC);
+    theme.secondary = brand_color(0x4A4458);
+    theme.secondary_hover = brand_color(0x564F64);
+    theme.secondary_active = brand_color(0x625B71);
+    theme.secondary_foreground = brand_color(0xE8DEF8);
     theme.button = theme.secondary;
     theme.button_hover = theme.secondary_hover;
     theme.button_active = theme.secondary_active;
@@ -870,47 +869,47 @@ fn apply_dark_brand_palette(theme: &mut Theme) {
     theme.button_secondary_active = theme.secondary_active;
     theme.button_secondary_foreground = theme.secondary_foreground;
 
-    theme.accent = brand_color(0x173E37);
-    theme.accent_foreground = brand_color(0xBDF8EF);
-    theme.list_hover = brand_color(0x1C2C27);
-    theme.list_active = brand_color(0x16372F);
+    theme.accent = brand_color(0x4A4458);
+    theme.accent_foreground = brand_color(0xE8DEF8);
+    theme.list_hover = brand_color(0x2B2930);
+    theme.list_active = brand_color(0x4F378B);
 
-    theme.sidebar = brand_color(0x07100E);
-    theme.sidebar_foreground = brand_color(0xE0EDE9);
-    theme.sidebar_border = brand_color(0x1D2E29);
-    theme.sidebar_accent = brand_color(0x153A33);
-    theme.sidebar_accent_foreground = brand_color(0xECFBF7);
-    theme.sidebar_primary = brand_color(0x27B7A7);
-    theme.sidebar_primary_foreground = brand_color(0x051310);
+    theme.sidebar = brand_color(0x1D1B20);
+    theme.sidebar_foreground = brand_color(0xE6E0E9);
+    theme.sidebar_border = brand_color(0x49454F);
+    theme.sidebar_accent = brand_color(0x4A4458);
+    theme.sidebar_accent_foreground = brand_color(0xE8DEF8);
+    theme.sidebar_primary = brand_color(0xD0BCFF);
+    theme.sidebar_primary_foreground = brand_color(0x381E72);
 
-    theme.success = brand_color(0x3BC48A);
-    theme.success_hover = brand_color(0x48D29A);
-    theme.success_active = brand_color(0x2FAA76);
-    theme.success_foreground = brand_color(0x04140D);
+    theme.success = brand_color(0x8FD18B);
+    theme.success_hover = brand_color(0xA0DDA0);
+    theme.success_active = brand_color(0x74BD70);
+    theme.success_foreground = brand_color(0x073100);
     theme.button_success = theme.success;
     theme.button_success_hover = theme.success_hover;
     theme.button_success_active = theme.success_active;
     theme.button_success_foreground = theme.success_foreground;
 
-    theme.danger = brand_color(0xF06B6B);
-    theme.danger_hover = brand_color(0xF37E7E);
-    theme.danger_active = brand_color(0xD95A5A);
-    theme.danger_foreground = brand_color(0x1B0606);
-    theme.button_danger = brand_color(0xC94C4C);
-    theme.button_danger_hover = brand_color(0xD95A5A);
-    theme.button_danger_active = brand_color(0xB63F3F);
-    theme.button_danger_foreground = brand_color(0xFFFFFF);
+    theme.danger = brand_color(0xF2B8B5);
+    theme.danger_hover = brand_color(0xF7C6C3);
+    theme.danger_active = brand_color(0xE5A29F);
+    theme.danger_foreground = brand_color(0x601410);
+    theme.button_danger = theme.danger;
+    theme.button_danger_hover = theme.danger_hover;
+    theme.button_danger_active = theme.danger_active;
+    theme.button_danger_foreground = theme.danger_foreground;
 
-    theme.warning = brand_color(0xE9B55E);
-    theme.warning_foreground = brand_color(0x1D1303);
+    theme.warning = brand_color(0xFFB951);
+    theme.warning_foreground = brand_color(0x402D00);
     theme.scrollbar = theme.background;
-    theme.scrollbar_thumb = brand_color(0x314E45);
-    theme.scrollbar_thumb_hover = brand_color(0x42665B);
+    theme.scrollbar_thumb = brand_color(0x49454F);
+    theme.scrollbar_thumb_hover = brand_color(0x938F99);
     theme.switch = theme.primary;
-    theme.switch_thumb = brand_color(0xEAF5F1);
+    theme.switch_thumb = brand_color(0xE6E0E9);
 }
 
-fn apply_brand_accent_aliases(theme: &mut Theme) {
+fn apply_md3_accent_aliases(theme: &mut Theme) {
     theme.link = theme.primary;
     theme.link_hover = theme.primary_hover;
     theme.link_active = theme.primary_active;
@@ -927,13 +926,13 @@ fn apply_brand_accent_aliases(theme: &mut Theme) {
     theme.slider_thumb = theme.primary_foreground;
 }
 
-fn apply_brand_palette(theme: &mut Theme) {
+fn apply_md3_palette(theme: &mut Theme) {
     if theme.is_dark() {
-        apply_dark_brand_palette(theme);
+        apply_dark_md3_palette(theme);
     } else {
-        apply_light_brand_palette(theme);
+        apply_light_md3_palette(theme);
     }
-    apply_brand_accent_aliases(theme);
+    apply_md3_accent_aliases(theme);
     theme.radius = px(10.);
     theme.radius_lg = px(16.);
     theme.font_size = px(15.);
@@ -949,7 +948,7 @@ fn apply_theme(theme: ThemePreference, window: Option<&mut Window>, cx: &mut Con
             .unwrap_or(ThemeMode::Light),
     };
     Theme::change(mode, window, cx);
-    Theme::update(cx, apply_brand_palette);
+    Theme::update(cx, apply_md3_palette);
 }
 
 fn input_value(input: &Entity<InputState>, cx: &Context<LauncherApp>) -> String {
@@ -2342,15 +2341,10 @@ impl LauncherApp {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let background = cx.theme().background;
         let primary = cx.theme().primary;
-        let muted_fg = cx.theme().muted_foreground;
-        let success = cx.theme().success;
-        let danger = cx.theme().danger;
+        let outline = cx.theme().muted_foreground;
         let selected_id = self.selected_instance_id.clone();
-        let selected = selected_id
-            .as_deref()
-            .and_then(|id| self.instances.get(id))
-            .cloned();
         let active_account = self.accounts.active().cloned();
         let running = selected_id
             .as_deref()
@@ -2358,188 +2352,172 @@ impl LauncherApp {
             .map(|view| view.status.clone());
         let selected_running = running == Some(GameStatus::Running);
         let has_account = active_account.is_some();
-        let has_instance = selected.is_some();
-        let status = running.clone().map(|status| match status {
-            GameStatus::Running => ("运行中", success),
-            GameStatus::Exited { success: true, .. } => ("已正常退出", muted_fg),
-            GameStatus::Exited { success: false, .. } => ("异常退出", danger),
-            GameStatus::Failed(_) => ("启动失败", danger),
-        });
+        let has_instance = selected_id.is_some();
         let can_launch = has_account && has_instance && !selected_running;
-        let status_text = if selected_running {
-            "游戏正在运行"
-        } else if !has_account {
-            "请先添加账户"
-        } else if !has_instance {
-            "请选择一个实例"
-        } else {
-            "准备就绪"
-        };
-
-        let launch_panel = Self::panel(cx)
-            .w_full()
-            .items_center()
-            .gap_4()
-            .p_6()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().w(px(24.)).h(px(3.)).rounded_full().bg(primary))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_bold()
-                                    .text_color(primary)
-                                    .child("VOID LAUNCHER"),
-                            ),
-                    )
-                    .when_some(status, |row, (text, color)| {
-                        row.child(status_badge(text, color))
-                    }),
-            )
-            .child(
-                Button::new("home-primary")
-                    .hero_action()
-                    .primary()
-                    .text_lg()
-                    .label("启动游戏")
-                    .disabled(!can_launch)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(id) = this.selected_instance_id.clone() {
-                            this.launch_instance(&id, cx);
-                        }
-                    })),
-            )
-            .child(div().text_sm().text_color(muted_fg).child(status_text));
-
-        let instance_title = selected
-            .as_ref()
-            .map(|instance| instance.name.clone())
-            .unwrap_or_else(|| "未选择实例".into());
-        let instance_detail = selected
-            .as_ref()
-            .map(|instance| {
-                format!(
-                    "Minecraft {} · {}",
-                    instance.version_id,
-                    instance.loader.as_deref().unwrap_or("标准安装")
-                )
-            })
-            .unwrap_or_else(|| "从本机扫描结果或托管实例中选择".into());
-        let instance_card = Self::panel(cx)
-            .flex_1()
-            .min_w(px(240.))
-            .min_h(px(132.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_xs().text_color(muted_fg).child("选择实例"))
-                    .child(
-                        Button::new("home-select-instance")
-                            .compact_action()
-                            .secondary()
-                            .label("选择实例")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Instances;
-                                this.notice = None;
-                                this.pending_account_removal = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_lg().font_bold().child(instance_title))
-                    .child(div().text_xs().text_color(muted_fg).child(instance_detail)),
-            );
-
         let account_name = active_account
             .as_ref()
             .map(|account| account.username.clone())
             .unwrap_or_else(|| "未登录".into());
-        let account_detail = active_account
+        let account_key = active_account
             .as_ref()
-            .map(|account| account_kind_label(account.kind))
-            .unwrap_or("添加正版或离线账户");
+            .map(|account| account.id.clone())
+            .unwrap_or_else(|| "none".into());
         let account_skin = active_account
             .as_ref()
             .and_then(|account| account.skin_path.as_deref());
-        let account_card = Self::panel(cx)
-            .flex_1()
-            .min_w(px(240.))
-            .min_h(px(132.))
+        let orbit_active = can_launch || selected_running;
+        let orbit_duration = if selected_running {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(9)
+        };
+
+        let avatar_frame = div()
+            .relative()
+            .size(px(152.))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_xs().text_color(muted_fg).child("皮肤与名称"))
-                    .child(
-                        Button::new("home-account-settings")
-                            .compact_action()
-                            .secondary()
-                            .label("账户设置")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Accounts;
-                                this.notice = None;
-                                this.pending_account_removal = None;
-                                cx.notify();
-                            })),
-                    ),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(outline.opacity(0.72)),
             )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(skin_avatar(account_skin, &account_name, 56., cx))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().text_lg().font_bold().child(account_name))
-                            .child(div().text_xs().text_color(muted_fg).child(account_detail)),
-                    ),
+            .when(orbit_active, |frame| {
+                frame.child(
+                    div()
+                        .absolute()
+                        .left(px(72.))
+                        .top(px(-4.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(primary)
+                        .with_animation(
+                            "home-avatar-orbit",
+                            Animation::new(orbit_duration).repeat().with_easing(linear),
+                            |this, delta| {
+                                let angle =
+                                    delta * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                                let x = 72.0 + 76.0 * angle.cos();
+                                let y = 72.0 + 76.0 * angle.sin();
+                                this.left(px(x)).top(px(y))
+                            },
+                        ),
+                )
+            })
+            .child(skin_avatar(account_skin, &account_name, 124., 62., cx))
+            .with_animation(
+                "home-avatar-enter",
+                Animation::new(Duration::from_millis(360)).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta).top(px((1.0 - delta) * 8.)),
             );
 
-        let medium_cards = h_flex()
+        let name = div()
+            .text_xl()
+            .font_bold()
+            .child(account_name)
+            .with_animation(
+                format!("home-name-{account_key}"),
+                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta),
+            );
+
+        let profile = v_flex()
+            .items_center()
+            .gap(px(20.))
+            .child(avatar_frame)
+            .child(name);
+
+        let instance_button = Button::new("home-select-instance")
+            .ghost()
+            .text_lg()
+            .text_color(primary)
+            .h(px(48.))
+            .px_5()
+            .label("实例切换")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = Page::Instances;
+                this.notice = None;
+                this.pending_account_removal = None;
+                cx.notify();
+            }));
+
+        let launch_button = Button::new("home-primary")
+            .hero_action()
+            .primary()
+            .text_lg()
+            .rounded(px(28.))
+            .label("启动")
+            .disabled(!can_launch)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(id) = this.selected_instance_id.clone() {
+                    this.launch_instance(&id, cx);
+                }
+            }));
+        let launch_control = div()
+            .relative()
+            .w(px(224.))
+            .h(px(56.))
+            .when(can_launch, |control| {
+                control.child(
+                    div()
+                        .absolute()
+                        .top(px(-6.))
+                        .left(px(-6.))
+                        .w(px(236.))
+                        .h(px(68.))
+                        .rounded(px(34.))
+                        .bg(primary)
+                        .with_animation(
+                            "home-launch-halo",
+                            Animation::new(Duration::from_millis(1800))
+                                .repeat()
+                                .with_easing(|delta| (delta * std::f32::consts::PI).sin()),
+                            |this, delta| this.opacity(delta * 0.18),
+                        ),
+                )
+            })
+            .child(launch_button);
+
+        let controls = v_flex()
+            .relative()
+            .items_center()
+            .gap(px(44.))
+            .child(instance_button)
+            .child(launch_control)
+            .with_animation(
+                "home-controls-enter",
+                Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta).top(px((1.0 - delta) * 10.)),
+            );
+
+        let content = v_flex()
             .w_full()
-            .gap_4()
-            .items_stretch()
-            .flex_wrap()
-            .child(instance_card)
-            .child(account_card);
+            .max_w(px(420.))
+            .items_center()
+            .gap(px(44.))
+            .child(profile)
+            .child(controls);
 
-        let mut content = v_flex()
-            .w_full()
-            .gap_5()
-            .child(launch_panel)
-            .child(medium_cards);
-
-        if let Some(download_card) = self.render_download_card(cx) {
-            content = content.child(download_card);
-        }
-
-        v_flex()
+        let download_card = self.render_download_card(cx);
+        let mut page = v_flex()
             .id("home-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p_6()
-            .gap_5()
-            .child(content)
-            .into_any_element()
+            .bg(background)
+            .p_8()
+            .items_center();
+        if download_card.is_none() {
+            page = page.justify_center();
+        }
+        page = page.child(content);
+        if let Some(download_card) = download_card {
+            page = page.child(div().w_full().max_w(px(520.)).mt_5().child(download_card));
+        }
+        page.into_any_element()
     }
 }
 
@@ -3129,6 +3107,7 @@ impl LauncherApp {
                                 account.skin_path.as_deref(),
                                 &account.username,
                                 40.,
+                                10.,
                                 cx,
                             ))
                             .child(
@@ -3243,6 +3222,7 @@ impl LauncherApp {
                         pending_offline_skin.as_deref(),
                         offline_avatar_name,
                         52.,
+                        12.,
                         cx,
                     ))
                     .child(
@@ -4125,6 +4105,7 @@ fn skin_avatar(
     skin_path: Option<&Path>,
     fallback_name: &str,
     size: f32,
+    radius: f32,
     cx: &Context<LauncherApp>,
 ) -> AnyElement {
     if let Some(avatar_path) = skin_path
@@ -4134,16 +4115,32 @@ fn skin_avatar(
         return div()
             .size(px(size))
             .flex_shrink_0()
-            .rounded(px(12.))
+            .rounded(px(radius))
             .overflow_hidden()
             .border_1()
             .border_color(cx.theme().border)
             .child(img(avatar_path).size_full())
             .into_any_element();
     }
-    Avatar::new()
-        .name(fallback_name.to_owned())
-        .with_size(px(size))
+    let initial = fallback_name
+        .chars()
+        .find(|character| !character.is_whitespace())
+        .map(|character| character.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_owned());
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(size * 0.36))
+        .font_bold()
+        .text_color(cx.theme().foreground)
+        .child(initial)
         .into_any_element()
 }
 
