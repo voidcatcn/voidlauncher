@@ -28,8 +28,8 @@ use launcher_core::{
     discover_local_versions, save_accounts, save_instances, save_settings, skin, split_arguments,
 };
 use launcher_platform::{
-    AppPaths, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress, JavaSource,
-    OsKind, PlatformInfo, discover_java, fixed_disk_roots, inspect_java,
+    AppPaths, ArchKind, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress,
+    JavaSource, OsKind, PlatformInfo, discover_java, fixed_disk_roots, inspect_java,
     normalize_local_path_input, scan_java_candidates,
 };
 use tokio::runtime::Handle as TokioHandle;
@@ -769,6 +769,7 @@ fn apply_light_md3_palette(theme: &mut Theme) {
     theme.border = brand_color(0xCAC4D0);
     theme.input = brand_color(0xE7E0EC);
     theme.ring = brand_color(0x6750A4);
+    theme.caret = brand_color(0x6750A4);
     theme.selection = brand_color(0xEADDFF);
     theme.progress_bar = brand_color(0x6750A4);
 
@@ -844,6 +845,7 @@ fn apply_dark_md3_palette(theme: &mut Theme) {
     theme.border = brand_color(0x49454F);
     theme.input = brand_color(0x49454F);
     theme.ring = brand_color(0xD0BCFF);
+    theme.caret = brand_color(0xD0BCFF);
     theme.selection = brand_color(0x4F378B);
     theme.progress_bar = brand_color(0xD0BCFF);
 
@@ -2124,9 +2126,9 @@ impl LauncherApp {
         let muted_fg = cx.theme().muted_foreground;
         let title = self.page.title();
         let platform_text = format!(
-            "{:?} · {:?} · {}",
-            self.platform.os,
-            self.platform.arch,
+            "{} · {} · {}",
+            os_label(self.platform.os),
+            arch_label(self.platform.arch),
             format_bytes(self.platform.total_memory_bytes)
         );
         h_flex()
@@ -2134,7 +2136,7 @@ impl LauncherApp {
             .flex_shrink_0()
             .items_center()
             .justify_between()
-            .px_8()
+            .px_6()
             .border_b_1()
             .border_color(border)
             .child(
@@ -2183,14 +2185,14 @@ impl LauncherApp {
         };
         Some(
             div()
-                .mx_8()
-                .mt_6()
-                .px_5()
-                .py_4()
+                .mx_6()
+                .mt_4()
+                .px_4()
+                .py_3()
                 .rounded(px(12.))
                 .border_1()
-                .border_color(color)
-                .bg(cx.theme().popover)
+                .border_color(color.opacity(0.32))
+                .bg(color.opacity(0.10))
                 .child(
                     h_flex()
                         .gap_3()
@@ -2203,6 +2205,11 @@ impl LauncherApp {
                                 .child(notice.text.clone()),
                         ),
                 )
+                .with_animation(
+                    format!("notice-{}", truncate_chars(&notice.text, 24)),
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    |this, delta| this.opacity(delta),
+                )
                 .into_any_element(),
         )
     }
@@ -2212,7 +2219,7 @@ impl LauncherApp {
             return None;
         }
         let muted_fg = cx.theme().muted_foreground;
-        let track = cx.theme().muted;
+        let track = cx.theme().border;
         let primary = cx.theme().primary;
         let progress = self.download.progress;
         let fraction = if progress.bytes_total == 0 {
@@ -2302,7 +2309,7 @@ impl LauncherApp {
                 .child(
                     div()
                         .w_full()
-                        .h(px(12.))
+                        .h(px(8.))
                         .rounded_full()
                         .bg(track)
                         .overflow_hidden()
@@ -2331,13 +2338,23 @@ impl LauncherApp {
     }
 
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        match self.page {
+        let page_key = self.page.title();
+        let page = match self.page {
             Page::Home => self.render_home(cx),
             Page::Instances => self.render_instances(cx),
             Page::Versions => self.render_versions(cx),
             Page::Accounts => self.render_accounts(cx),
             Page::Settings => self.render_settings(cx),
-        }
+        };
+        div()
+            .size_full()
+            .child(page)
+            .with_animation(
+                format!("page-{page_key}"),
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta),
+            )
+            .into_any_element()
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2397,7 +2414,10 @@ impl LauncherApp {
                         .bg(primary)
                         .with_animation(
                             "home-avatar-orbit",
-                            Animation::new(orbit_duration).repeat().with_easing(linear),
+                            Animation::new(orbit_duration)
+                                .repeat()
+                                .with_easing(linear)
+                                .with_max_fps(30.),
                             |this, delta| {
                                 let angle =
                                     delta * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
@@ -2475,7 +2495,8 @@ impl LauncherApp {
                             "home-launch-halo",
                             Animation::new(Duration::from_millis(1800))
                                 .repeat()
-                                .with_easing(|delta| (delta * std::f32::consts::PI).sin()),
+                                .with_easing(|delta| (delta * std::f32::consts::PI).sin())
+                                .with_max_fps(30.),
                             |this, delta| this.opacity(delta * 0.18),
                         ),
                 )
@@ -2547,8 +2568,8 @@ impl LauncherApp {
                     v_flex()
                         .gap_2()
                         .min_w_0()
-                        .child(div().font_bold().child("本机已有实例"))
-                        .child(div().text_xs().text_color(muted_fg).child(format!(
+                        .child(div().text_lg().font_bold().child("本机已有实例"))
+                        .child(div().text_sm().text_color(muted_fg).child(format!(
                             "扫描 {} 下的 versions 目录，已识别 {} 个本机版本",
                             shorten_path(&root),
                             local_count
@@ -2566,10 +2587,14 @@ impl LauncherApp {
         );
 
         let form = Self::card(cx)
-            .child(div().text_lg().font_bold().child("创建并安装实例"))
-            .child(div().text_sm().text_color(muted_fg).child(
-                "版本元数据只从 Mojang 官方读取；可选 BMCLAPI 仅重写带可信校验和的下载文件。",
-            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_bold().child("创建并安装实例"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "版本元数据只从 Mojang 官方读取；可选 BMCLAPI 仅重写带可信校验和的下载文件。",
+                    )),
+            )
             .child(
                 h_flex()
                     .gap_4()
@@ -2665,7 +2690,7 @@ impl LauncherApp {
                 }));
             page = page.child(
                 Self::card(cx)
-                    .child(div().font_bold().child("最近正式版"))
+                    .child(div().text_lg().font_bold().child("最近正式版"))
                     .child(choices),
             );
         }
@@ -2673,10 +2698,14 @@ impl LauncherApp {
         if self.instances.instances.is_empty() {
             page = page.child(
                 Self::card(cx)
-                    .child(div().font_bold().child("还没有实例"))
-                    .child(div().text_sm().text_color(muted_fg).child(
-                        "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
-                    )),
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_lg().font_bold().child("还没有实例"))
+                            .child(div().text_sm().text_color(muted_fg).child(
+                                "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
+                            )),
+                    ),
             );
         }
 
@@ -2712,7 +2741,11 @@ impl LauncherApp {
                     .rounded(px(12.))
                     .border_1()
                     .border_color(if selected { primary } else { border })
-                    .bg(popover)
+                    .bg(if selected {
+                        primary.opacity(0.08)
+                    } else {
+                        popover
+                    })
                     .child(
                         h_flex()
                             .justify_between()
@@ -2930,12 +2963,16 @@ impl LauncherApp {
         if !self.versions_loaded {
             page = page.child(
                 Self::card(cx)
-                    .child(div().font_bold().child("尚未载入版本列表"))
-                    .child(div().text_sm().text_color(muted_fg).child(
-                        "点击右上角“刷新版本”从 Mojang 获取清单；成功后缓存到本地，断网时继续使用缓存。",
-                    ))
                     .child(
-                        h_flex().child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_lg().font_bold().child("尚未载入版本列表"))
+                            .child(div().text_sm().text_color(muted_fg).child(
+                                "点击右上角“刷新版本”从 Mojang 获取清单；成功后缓存到本地，断网时继续使用缓存。",
+                            )),
+                    )
+                    .child(
+                        h_flex().pt_1().child(
                             Button::new("versions-inline-refresh").toolbar_action()
                                 .primary()
                                 .label("载入版本列表")
@@ -2947,6 +2984,11 @@ impl LauncherApp {
                     ),
             );
         } else if filtered.is_empty() {
+            let empty_title = if query_active {
+                "没有匹配的版本"
+            } else {
+                "当前筛选无结果"
+            };
             let empty_message = if query_active {
                 format!(
                     "没有匹配“{}”的版本；请调整关键词或筛选条件。",
@@ -2956,7 +2998,12 @@ impl LauncherApp {
                 "当前筛选条件下没有版本。".into()
             };
             page = page.child(
-                Self::card(cx).child(div().text_sm().text_color(muted_fg).child(empty_message)),
+                Self::card(cx).child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_lg().font_bold().child(empty_title))
+                        .child(div().text_sm().text_color(muted_fg).child(empty_message)),
+                ),
             );
         } else {
             let rows = filtered.into_iter().map(|version| {
@@ -3051,10 +3098,15 @@ impl LauncherApp {
         if self.accounts.accounts.is_empty() {
             page = page.child(
                 Self::card(cx).child(
-                    div()
-                        .text_sm()
-                        .text_color(muted_fg)
-                        .child("还没有账户，请在下方添加。"),
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_lg().font_bold().child("还没有账户"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("请在下方添加 Microsoft、离线或 Yggdrasil 账户。"),
+                        ),
                 ),
             );
         } else {
@@ -3096,7 +3148,11 @@ impl LauncherApp {
                     .rounded(px(12.))
                     .border_1()
                     .border_color(if is_active { primary } else { border })
-                    .bg(muted)
+                    .bg(if is_active {
+                        primary.opacity(0.08)
+                    } else {
+                        muted
+                    })
                     .child(
                         h_flex()
                             .gap_3()
@@ -3208,10 +3264,14 @@ impl LauncherApp {
                 "选择 64×64 或 64×32 PNG 皮肤；启动时通过资源包应用，不上传文件".into()
             });
         let offline = Self::card(cx)
-            .child(div().font_bold().child("离线账户"))
-            .child(div().text_sm().text_color(muted_fg).child(
-                "离线 UUID 使用 Java 的 OfflinePlayer 算法生成；适合本地测试，不提供正版所有权验证。",
-            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_bold().child("离线账户"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "离线 UUID 使用 Java 的 OfflinePlayer 算法生成；适合本地测试，不提供正版所有权验证。",
+                    )),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -3272,10 +3332,19 @@ impl LauncherApp {
             );
 
         let yggdrasil = Self::card(cx)
-            .child(div().font_bold().child("Yggdrasil / authlib-injector"))
-            .child(div().text_sm().text_color(muted_fg).child(
-                "输入认证服务器地址；如果只填站点根地址，启动器会尝试读取 X-Authlib-Injector-API-Location 或使用 /api/yggdrasil。",
-            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_bold()
+                            .child("Yggdrasil / authlib-injector"),
+                    )
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "输入认证服务器地址；如果只填站点根地址，启动器会尝试读取 X-Authlib-Injector-API-Location 或使用 /api/yggdrasil。",
+                    )),
+            )
             .child(
                 v_flex().gap_4()
                     .child(labeled_input("服务器地址", &self.inputs.ygg_server, 460.))
@@ -3298,16 +3367,21 @@ impl LauncherApp {
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty());
         let microsoft = Self::card(cx)
-            .child(div().font_bold().child("Microsoft 正版账户"))
-            .child(div().text_sm().text_color(muted_fg).child(
-                "使用系统浏览器 + OAuth 2.0 Authorization Code + PKCE；启动器不接触 Microsoft 密码。",
-            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_bold().child("Microsoft 正版账户"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "使用系统浏览器 + OAuth 2.0 Authorization Code + PKCE；启动器不接触 Microsoft 密码。",
+                    )),
+            )
             .when(!has_client_id, |card| {
                 card.child(
                     div()
                         .rounded(px(12.))
                         .border_1()
-                        .border_color(warning)
+                        .border_color(warning.opacity(0.35))
+                        .bg(warning.opacity(0.10))
                         .px_4()
                         .py_3()
                         .child(
@@ -3632,7 +3706,7 @@ impl LauncherApp {
                 panel = panel.child(
                     div()
                         .w_full()
-                        .h(px(12.))
+                        .h(px(8.))
                         .rounded_full()
                         .bg(border)
                         .overflow_hidden()
@@ -3817,7 +3891,7 @@ impl LauncherApp {
         let java_tools_card = Self::card(cx)
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_1()
                     .child(div().text_lg().font_bold().child("Java 下载与本机检测"))
                     .child(div().text_sm().text_color(muted_fg).child(
                         "下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试；不可用时会显式提示回退。",
@@ -3828,7 +3902,7 @@ impl LauncherApp {
             .child(detected_java);
 
         let info_card = Self::card(cx)
-            .child(div().font_bold().child("运行信息"))
+            .child(div().text_lg().font_bold().child("运行信息"))
             .child(v_flex().gap_4().children([
                 info_row(
                     "配置目录",
@@ -3851,9 +3925,9 @@ impl LauncherApp {
                 info_row(
                     "平台",
                     format!(
-                        "{:?} · {:?} · {} 内存",
-                        self.platform.os,
-                        self.platform.arch,
+                        "{} · {} · {} 内存",
+                        os_label(self.platform.os),
+                        arch_label(self.platform.arch),
                         format_bytes(self.platform.total_memory_bytes)
                     ),
                     border,
@@ -3997,7 +4071,8 @@ impl LauncherApp {
                 div()
                     .rounded(px(12.))
                     .border_1()
-                    .border_color(danger)
+                    .border_color(danger.opacity(0.35))
+                    .bg(danger.opacity(0.10))
                     .px_4()
                     .py_3()
                     .text_sm()
@@ -4179,6 +4254,24 @@ fn account_kind_label(kind: AccountKind) -> &'static str {
         AccountKind::Microsoft => "Microsoft 正版",
         AccountKind::Offline => "离线账户",
         AccountKind::Yggdrasil => "Yggdrasil",
+    }
+}
+
+fn os_label(os: OsKind) -> &'static str {
+    match os {
+        OsKind::Windows => "Windows",
+        OsKind::MacOs => "macOS",
+        OsKind::Linux => "Linux",
+        OsKind::Other => "其他系统",
+    }
+}
+
+fn arch_label(arch: ArchKind) -> &'static str {
+    match arch {
+        ArchKind::X86 => "x86",
+        ArchKind::X86_64 => "x64",
+        ArchKind::Arm64 => "ARM64",
+        ArchKind::Other => "其他架构",
     }
 }
 
