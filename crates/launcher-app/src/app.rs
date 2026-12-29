@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::*;
 use gpui_kit::component::{
@@ -235,6 +236,7 @@ pub struct LauncherApp {
     show_snapshots: bool,
     instance_isolated: bool,
     selected_instance_id: Option<String>,
+    home_instance_picker_open: bool,
     running: HashMap<String, RunningView>,
     download: DownloadUi,
     notice: Option<Notice>,
@@ -418,6 +420,7 @@ impl LauncherApp {
             show_snapshots: false,
             instance_isolated: true,
             selected_instance_id,
+            home_instance_picker_open: false,
             running: HashMap::new(),
             download: DownloadUi::default(),
             notice: None,
@@ -543,6 +546,19 @@ impl LauncherApp {
                             status: GameStatus::Running,
                         },
                     );
+                    self.selected_instance_id = Some(instance_id.clone());
+                    if let Some(record) = self
+                        .instances
+                        .instances
+                        .iter_mut()
+                        .find(|instance| instance.id == instance_id)
+                    {
+                        record.last_played_at = Some(Utc::now());
+                    }
+                    if let Err(error) = save_instances(self.paths.instances_file(), &self.instances)
+                    {
+                        tracing::warn!(%error, "failed to persist last played instance");
+                    }
                     self.set_notice(NoticeKind::Success, "Minecraft 已启动");
                 }
                 Err(error) => self.set_notice(NoticeKind::Error, format!("启动失败：{error}")),
@@ -1488,6 +1504,7 @@ impl LauncherApp {
     fn select_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
         if self.instances.get(instance_id).is_some() {
             self.selected_instance_id = Some(instance_id.to_owned());
+            self.home_instance_picker_open = false;
         }
         cx.notify();
     }
@@ -2051,6 +2068,7 @@ impl LauncherApp {
                 .active(current == page)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.page = page;
+                    this.home_instance_picker_open = false;
                     this.notice = None;
                     this.pending_account_removal = None;
                     cx.notify();
@@ -2182,6 +2200,7 @@ impl LauncherApp {
                                 .label("设置")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.page = Page::Settings;
+                                    this.home_instance_picker_open = false;
                                     this.notice = None;
                                     this.pending_account_removal = None;
                                     cx.notify();
@@ -2396,6 +2415,9 @@ impl LauncherApp {
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let background = cx.theme().background;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let selected_id = self.selected_instance_id.clone();
         let active_account = self.accounts.active().cloned();
@@ -2448,19 +2470,132 @@ impl LauncherApp {
             .child(avatar_frame)
             .child(name);
 
-        let instance_button = Button::new("home-select-instance")
+        let selected_instance_name = selected_id
+            .as_deref()
+            .and_then(|id| self.instances.get(id))
+            .map(|instance| instance.name.clone())
+            .unwrap_or_else(|| "未选择实例".into());
+        let mut common_instances = self.instances.instances.clone();
+        common_instances.sort_by(|left, right| {
+            let left_current = selected_id.as_deref() == Some(left.id.as_str());
+            let right_current = selected_id.as_deref() == Some(right.id.as_str());
+            right_current
+                .cmp(&left_current)
+                .then_with(|| right.last_played_at.cmp(&left.last_played_at))
+                .then_with(|| right.created_at.cmp(&left.created_at))
+        });
+        common_instances.truncate(4);
+
+        let picker_rows = if common_instances.is_empty() {
+            div()
+                .w_full()
+                .p_4()
+                .rounded(px(10.))
+                .bg(muted)
+                .text_sm()
+                .text_color(muted_fg)
+                .child("还没有实例，点击“浏览实例”创建或导入。")
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .children(common_instances.into_iter().map(|instance| {
+                    let option_id = instance.id.clone();
+                    let select_id = instance.id.clone();
+                    let is_current = selected_id.as_deref() == Some(instance.id.as_str());
+                    let detail = format!(
+                        "Minecraft {} · {}",
+                        instance.version_id,
+                        instance.loader.as_deref().unwrap_or("标准安装")
+                    );
+                    h_flex()
+                        .id(format!("home-instance-option-{option_id}"))
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if is_current { primary } else { border })
+                        .bg(if is_current {
+                            primary.opacity(0.10)
+                        } else {
+                            muted
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_instance(&select_id, cx);
+                            this.notice = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().font_bold().child(instance.name))
+                                .child(div().text_xs().text_color(muted_fg).child(detail)),
+                        )
+                        .when(is_current, |row| row.child(status_badge("当前", primary)))
+                        .into_any_element()
+                }))
+                .into_any_element()
+        };
+        let picker_content = v_flex()
+            .w_full()
+            .gap_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_lg()
+                            .font_bold()
+                            .child(selected_instance_name),
+                    )
+                    .child(
+                        Button::new("home-browse-instances")
+                            .compact_action()
+                            .secondary()
+                            .label("浏览实例")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.home_instance_picker_open = false;
+                                this.page = Page::Instances;
+                                this.notice = None;
+                                this.pending_account_removal = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(picker_rows);
+        let instance_trigger = Button::new("home-select-instance")
             .ghost()
             .text_lg()
             .text_color(primary)
             .h(px(48.))
             .px_5()
-            .label("实例切换")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.page = Page::Instances;
-                this.notice = None;
-                this.pending_account_removal = None;
+            .label("实例切换");
+        let instance_button = Popover::new("home-instance-picker")
+            .anchor(Anchor::TopCenter)
+            .offset(px(8.))
+            .w(px(400.))
+            .open(self.home_instance_picker_open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.home_instance_picker_open = *open;
                 cx.notify();
-            }));
+            }))
+            .trigger(instance_trigger)
+            .when(self.home_instance_picker_open, |popover| {
+                popover.child(picker_content)
+            });
 
         let launch_button = Button::new("home-primary")
             .hero_action()
@@ -3048,6 +3183,7 @@ impl LauncherApp {
                                 });
                                 this.instance_isolated = true;
                                 this.page = Page::Instances;
+                                this.home_instance_picker_open = false;
                                 this.set_notice(
                                     NoticeKind::Info,
                                     format!("已选择 Minecraft {}，请设置实例名称和内存后安装", id),
@@ -3437,6 +3573,7 @@ impl LauncherApp {
                             .label("前往设置")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.page = Page::Settings;
+                                this.home_instance_picker_open = false;
                                 this.notice = None;
                     this.pending_account_removal = None;
                                 cx.notify();
