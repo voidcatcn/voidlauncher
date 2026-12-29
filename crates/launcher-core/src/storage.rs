@@ -221,6 +221,8 @@ pub struct InstanceRecord {
     pub source: InstanceSource,
     #[serde(default)]
     pub loader: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,5 +368,23 @@ mod tests {
         assert!(accounts.active().is_some());
         assert!(accounts.remove("one"));
         assert!(accounts.active().is_none());
+    }
+
+    #[test]
+    fn instances_default_favorite_and_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("instances.json");
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"instances":[{"id":"local","name":"Test","version_id":"1.20.1","mode":"shared","game_dir":"C:/mc","content_root":"C:/mc","created_at":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .expect("write legacy instances");
+        let mut instances = load_instances(&path).expect("load legacy instances");
+        assert!(!instances.instances[0].favorite);
+
+        instances.instances[0].favorite = true;
+        save_instances(&path, &instances).expect("save favorite");
+        let reloaded = load_instances(&path).expect("reload instances");
+        assert!(reloaded.instances[0].favorite);
     }
 }

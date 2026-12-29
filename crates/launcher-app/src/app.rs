@@ -100,6 +100,7 @@ struct FormInputs {
 
 trait AppButtonSize {
     fn hero_action(self) -> Self;
+    fn icon_action(self) -> Self;
     fn header_action(self) -> Self;
     fn toolbar_action(self) -> Self;
     fn form_action(self) -> Self;
@@ -111,6 +112,10 @@ trait AppButtonSize {
 impl AppButtonSize for Button {
     fn hero_action(self) -> Self {
         self.h(px(56.)).w(px(224.))
+    }
+
+    fn icon_action(self) -> Self {
+        self.h(px(30.)).w(px(34.))
     }
 
     fn header_action(self) -> Self {
@@ -1043,6 +1048,7 @@ impl LauncherApp {
             last_played_at: None,
             source: InstanceSource::Managed,
             loader: None,
+            favorite: false,
         };
         self.start_install(record, cx);
     }
@@ -1501,6 +1507,36 @@ impl LauncherApp {
     fn select_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
         if self.instances.get(instance_id).is_some() {
             self.selected_instance_id = Some(instance_id.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn toggle_instance_favorite(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .instances
+            .instances
+            .iter()
+            .position(|instance| instance.id == instance_id)
+        else {
+            self.set_notice(NoticeKind::Error, "找不到要收藏的实例");
+            cx.notify();
+            return;
+        };
+        let previous = self.instances.instances[index].favorite;
+        self.instances.instances[index].favorite = !previous;
+        match save_instances(self.paths.instances_file(), &self.instances) {
+            Ok(()) => self.set_notice(
+                NoticeKind::Success,
+                if previous {
+                    "已取消收藏该实例"
+                } else {
+                    "已收藏该实例，将显示在主页常用实例中"
+                },
+            ),
+            Err(error) => {
+                self.instances.instances[index].favorite = previous;
+                self.set_notice(NoticeKind::Error, format!("收藏状态保存失败：{error}"));
+            }
         }
         cx.notify();
     }
@@ -2469,8 +2505,14 @@ impl LauncherApp {
             .and_then(|id| self.instances.get(id))
             .map(|instance| instance.name.clone())
             .unwrap_or_else(|| "未选择实例".into());
-        let mut common_instances = self.instances.instances.clone();
-        common_instances.sort_by(|left, right| {
+        let mut favorite_instances = self
+            .instances
+            .instances
+            .iter()
+            .filter(|instance| instance.favorite)
+            .cloned()
+            .collect::<Vec<_>>();
+        favorite_instances.sort_by(|left, right| {
             let left_current = selected_id.as_deref() == Some(left.id.as_str());
             let right_current = selected_id.as_deref() == Some(right.id.as_str());
             right_current
@@ -2478,23 +2520,27 @@ impl LauncherApp {
                 .then_with(|| right.last_played_at.cmp(&left.last_played_at))
                 .then_with(|| right.created_at.cmp(&left.created_at))
         });
-        common_instances.truncate(4);
 
-        let picker_rows = if common_instances.is_empty() {
+        let favorite_row = if favorite_instances.is_empty() {
             div()
                 .w_full()
-                .p_4()
+                .py_4()
                 .rounded(px(10.))
                 .bg(muted)
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_sm()
                 .text_color(muted_fg)
-                .child("还没有实例，点击“浏览实例”创建或导入。")
+                .child("没有常用实例")
                 .into_any_element()
         } else {
-            v_flex()
+            h_flex()
+                .id("home-favorite-scroll")
                 .w_full()
-                .gap_2()
-                .children(common_instances.into_iter().map(|instance| {
+                .gap_3()
+                .overflow_x_scroll()
+                .children(favorite_instances.into_iter().map(|instance| {
                     let option_id = instance.id.clone();
                     let select_id = instance.id.clone();
                     let is_current = selected_id.as_deref() == Some(instance.id.as_str());
@@ -2503,15 +2549,13 @@ impl LauncherApp {
                         instance.version_id,
                         instance.loader.as_deref().unwrap_or("标准安装")
                     );
-                    h_flex()
-                        .id(format!("home-instance-option-{option_id}"))
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(10.))
+                    v_flex()
+                        .id(format!("home-favorite-option-{option_id}"))
+                        .w(px(176.))
+                        .flex_shrink_0()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(12.))
                         .border_1()
                         .border_color(if is_current { primary } else { border })
                         .bg(if is_current {
@@ -2526,14 +2570,15 @@ impl LauncherApp {
                             cx.notify();
                         }))
                         .child(
-                            v_flex()
-                                .gap_1()
-                                .min_w_0()
-                                .flex_1()
-                                .child(div().font_bold().child(instance.name))
-                                .child(div().text_xs().text_color(muted_fg).child(detail)),
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(div().min_w_0().flex_1().font_bold().child(instance.name))
+                                .when(is_current, |row| row.child(status_badge("当前", primary))),
                         )
-                        .when(is_current, |row| row.child(status_badge("当前", primary)))
+                        .child(div().text_xs().text_color(muted_fg).child(detail))
                         .into_any_element()
                 }))
                 .into_any_element()
@@ -2576,7 +2621,7 @@ impl LauncherApp {
                             })),
                     ),
             )
-            .child(picker_rows);
+            .child(favorite_row);
 
         let launch_button = Button::new("home-primary")
             .hero_action()
@@ -2604,7 +2649,7 @@ impl LauncherApp {
 
         let content = v_flex()
             .w_full()
-            .max_w(px(420.))
+            .max_w(px(680.))
             .items_center()
             .gap(px(32.))
             .child(profile)
@@ -2815,6 +2860,8 @@ impl LauncherApp {
             let install_id = instance.id.clone();
             let launch_id = instance.id.clone();
             let stop_id = instance.id.clone();
+            let favorite_id = instance.id.clone();
+            let is_favorite = instance.favorite;
             let memory_text = format!(
                 "{} / {} MiB",
                 instance
@@ -2825,129 +2872,158 @@ impl LauncherApp {
                     .unwrap_or(self.settings.default_max_memory_mb)
             );
 
-            let row =
-                div()
-                    .w_full()
-                    .p_4()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(if selected { primary } else { border })
-                    .bg(if selected {
-                        primary.opacity(0.08)
-                    } else {
-                        popover
-                    })
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_start()
-                            .gap_4()
-                            .flex_wrap()
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .flex_1()
-                                    .min_w(px(260.))
-                                    .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(div().font_bold().child(instance.name.clone()))
-                                            .when(selected, |row| {
-                                                row.child(status_badge("当前", primary))
-                                            })
-                                            .when(is_local, |row| {
-                                                row.child(status_badge("本机", success))
-                                            })
-                                            .when_some(status.clone(), |row, status| {
-                                                let (text, color) = match status {
-                                                    GameStatus::Running => ("运行中", success),
-                                                    GameStatus::Exited {
-                                                        success: true, ..
-                                                    } => ("已退出", muted_fg),
-                                                    GameStatus::Exited {
-                                                        success: false, ..
-                                                    } => ("异常退出", danger),
-                                                    GameStatus::Failed(_) => ("失败", danger),
-                                                };
-                                                row.child(status_badge(text, color))
-                                            }),
-                                    )
-                                    .child(div().text_sm().child(format!(
-                                        "Minecraft {} · {} · {} · 内存 {}",
-                                        instance.version_id,
-                                        instance.loader.as_deref().unwrap_or("标准安装"),
-                                        match (is_local, instance.mode) {
-                                            (true, GameDirectoryMode::Isolated) => "本机隔离",
-                                            (true, GameDirectoryMode::Shared) => "共享 .minecraft",
-                                            (false, GameDirectoryMode::Isolated) => "实例隔离",
-                                            (false, GameDirectoryMode::Shared) => "共享 .minecraft",
-                                        },
-                                        memory_text
-                                    )))
-                                    .child(div().text_xs().text_color(muted_fg).child(format!(
+            let row = div()
+                .w_full()
+                .p_4()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(if selected { primary } else { border })
+                .bg(if selected {
+                    primary.opacity(0.08)
+                } else {
+                    popover
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_start()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .flex_1()
+                                .min_w(px(260.))
+                                .child(
+                                    h_flex()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(div().font_bold().child(instance.name.clone()))
+                                        .child(
+                                            Button::new(format!("instance-favorite-{favorite_id}"))
+                                                .icon_action()
+                                                .ghost()
+                                                .icon(if is_favorite {
+                                                    IconName::StarFill
+                                                } else {
+                                                    IconName::Star
+                                                })
+                                                .text_color(if is_favorite {
+                                                    primary
+                                                } else {
+                                                    muted_fg
+                                                })
+                                                .tooltip(if is_favorite {
+                                                    "取消收藏"
+                                                } else {
+                                                    "收藏"
+                                                })
+                                                .accessibility_label(if is_favorite {
+                                                    "取消收藏实例"
+                                                } else {
+                                                    "收藏实例"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_instance_favorite(&favorite_id, cx);
+                                                })),
+                                        )
+                                        .when(selected, |row| {
+                                            row.child(status_badge("当前", primary))
+                                        })
+                                        .when(is_local, |row| {
+                                            row.child(status_badge("本机", success))
+                                        })
+                                        .when_some(status.clone(), |row, status| {
+                                            let (text, color) = match status {
+                                                GameStatus::Running => ("运行中", success),
+                                                GameStatus::Exited { success: true, .. } => {
+                                                    ("已退出", muted_fg)
+                                                }
+                                                GameStatus::Exited { success: false, .. } => {
+                                                    ("异常退出", danger)
+                                                }
+                                                GameStatus::Failed(_) => ("失败", danger),
+                                            };
+                                            row.child(status_badge(text, color))
+                                        }),
+                                )
+                                .child(div().text_sm().child(format!(
+                                    "Minecraft {} · {} · {} · 内存 {}",
+                                    instance.version_id,
+                                    instance.loader.as_deref().unwrap_or("标准安装"),
+                                    match (is_local, instance.mode) {
+                                        (true, GameDirectoryMode::Isolated) => "本机隔离",
+                                        (true, GameDirectoryMode::Shared) => "共享 .minecraft",
+                                        (false, GameDirectoryMode::Isolated) => "实例隔离",
+                                        (false, GameDirectoryMode::Shared) => "共享 .minecraft",
+                                    },
+                                    memory_text
+                                )))
+                                .child(
+                                    div().text_xs().text_color(muted_fg).child(format!(
                                         "游戏目录：{}",
                                         instance.game_dir.display()
-                                    ))),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_4()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .child(
-                                        Button::new(format!("instance-select-{select_id}"))
+                                    )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_4()
+                                .flex_wrap()
+                                .justify_end()
+                                .child(
+                                    Button::new(format!("instance-select-{select_id}"))
+                                        .compact_action()
+                                        .secondary()
+                                        .label("选择")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_instance(&select_id, cx);
+                                        })),
+                                )
+                                .when(!is_local, |buttons| {
+                                    buttons.child(
+                                        Button::new(format!("instance-install-{install_id}"))
                                             .compact_action()
                                             .secondary()
-                                            .label("选择")
+                                            .label("安装 / 修复")
+                                            .disabled(self.download.active)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_instance(&select_id, cx);
+                                                this.install_existing(&install_id, cx);
                                             })),
                                     )
-                                    .when(!is_local, |buttons| {
-                                        buttons.child(
-                                            Button::new(format!("instance-install-{install_id}"))
-                                                .compact_action()
-                                                .secondary()
-                                                .label("安装 / 修复")
-                                                .disabled(self.download.active)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.install_existing(&install_id, cx);
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(format!("instance-launch-{launch_id}"))
+                                })
+                                .child(
+                                    Button::new(format!("instance-launch-{launch_id}"))
+                                        .compact_action()
+                                        .primary()
+                                        .label("启动")
+                                        .disabled(is_running)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.launch_instance(&launch_id, cx);
+                                        })),
+                                )
+                                .when(is_running, |buttons| {
+                                    buttons.child(
+                                        Button::new(format!("instance-stop-{stop_id}"))
                                             .compact_action()
-                                            .primary()
-                                            .label("启动")
-                                            .disabled(is_running)
+                                            .danger()
+                                            .label("停止")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.launch_instance(&launch_id, cx);
+                                                this.stop_instance(&stop_id, cx);
                                             })),
                                     )
-                                    .when(is_running, |buttons| {
-                                        buttons.child(
-                                            Button::new(format!("instance-stop-{stop_id}"))
-                                                .compact_action()
-                                                .danger()
-                                                .label("停止")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.stop_instance(&stop_id, cx);
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(format!("instance-remove-{remove_id}"))
-                                            .compact_action()
-                                            .ghost()
-                                            .label("移除")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_instance_record(&remove_id, cx);
-                                            })),
-                                    ),
-                            ),
-                    );
+                                })
+                                .child(
+                                    Button::new(format!("instance-remove-{remove_id}"))
+                                        .compact_action()
+                                        .ghost()
+                                        .label("移除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_instance_record(&remove_id, cx);
+                                        })),
+                                ),
+                        ),
+                );
             page = page.child(reveal(
                 format!("instance-row-{row_id}"),
                 100 + (index as u64 * 25).min(120),
@@ -4533,6 +4609,7 @@ fn merge_discovered_instances(
             last_played_at: None,
             source: InstanceSource::Local,
             loader,
+            favorite: false,
         });
     }
 
