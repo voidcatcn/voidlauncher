@@ -97,6 +97,56 @@ struct FormInputs {
     concurrency: Entity<InputState>,
 }
 
+trait AppButtonSize {
+    fn header_action(self) -> Self;
+    fn toolbar_action(self) -> Self;
+    fn form_action(self) -> Self;
+    fn wide_action(self) -> Self;
+    fn compact_action(self) -> Self;
+    fn inline_action(self) -> Self;
+    fn inline_toolbar_action(self) -> Self;
+    fn choice_action(self) -> Self;
+    fn choice_wide_action(self) -> Self;
+}
+
+impl AppButtonSize for Button {
+    fn header_action(self) -> Self {
+        self.h(px(34.)).w(px(104.))
+    }
+
+    fn toolbar_action(self) -> Self {
+        self.h(px(36.)).w(px(128.))
+    }
+
+    fn form_action(self) -> Self {
+        self.h(px(36.)).w(px(148.))
+    }
+
+    fn wide_action(self) -> Self {
+        self.h(px(36.)).w(px(200.))
+    }
+
+    fn compact_action(self) -> Self {
+        self.h(px(32.)).w(px(104.))
+    }
+
+    fn inline_action(self) -> Self {
+        self.h(px(32.)).w(px(76.))
+    }
+
+    fn inline_toolbar_action(self) -> Self {
+        self.h(px(36.)).w(px(76.))
+    }
+
+    fn choice_action(self) -> Self {
+        self.h(px(34.)).w(px(88.))
+    }
+
+    fn choice_wide_action(self) -> Self {
+        self.h(px(34.)).w(px(112.))
+    }
+}
+
 #[derive(Default)]
 struct JavaDownloadUi {
     active: bool,
@@ -1816,10 +1866,11 @@ impl LauncherApp {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_3()
                     .items_center()
                     .child(
                         Button::new("header-refresh-versions")
+                            .header_action()
                             .secondary()
                             .label(if self.versions_loading {
                                 "刷新中…"
@@ -1832,6 +1883,7 @@ impl LauncherApp {
                     .when(self.page != Page::Settings, |row| {
                         row.child(
                             Button::new("header-open-settings")
+                                .header_action()
                                 .ghost()
                                 .label("设置")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1941,6 +1993,7 @@ impl LauncherApp {
                                 .gap_2()
                                 .child(
                                     Button::new("download-toggle")
+                                        .toolbar_action()
                                         .secondary()
                                         .label(if self.download.paused {
                                             "继续"
@@ -1954,6 +2007,7 @@ impl LauncherApp {
                                 )
                                 .child(
                                     Button::new("download-cancel")
+                                        .toolbar_action()
                                         .danger()
                                         .label(if self.download.cancelling {
                                             "取消中…"
@@ -2121,6 +2175,7 @@ impl LauncherApp {
                     .flex_wrap()
                     .child(
                         Button::new("home-primary")
+                            .toolbar_action()
                             .primary()
                             .label(primary_label)
                             .disabled(has_account && has_instance && selected_running)
@@ -2142,6 +2197,7 @@ impl LauncherApp {
                     )
                     .child(
                         Button::new("home-stop")
+                            .toolbar_action()
                             .danger()
                             .label("停止游戏")
                             .disabled(!selected_running)
@@ -2153,6 +2209,7 @@ impl LauncherApp {
                     )
                     .child(
                         Button::new("home-refresh-log")
+                            .toolbar_action()
                             .secondary()
                             .label("刷新日志")
                             .disabled(selected.is_none())
@@ -2249,8 +2306,9 @@ impl LauncherApp {
                 )
                 .child(
                     Button::new("instances-rescan-local")
+                        .toolbar_action()
                         .secondary()
-                        .label("重新扫描本机实例")
+                        .label("重新扫描")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rescan_local_instances(cx);
                         })),
@@ -2289,6 +2347,7 @@ impl LauncherApp {
                             )
                             .child(
                                 Button::new("instance-create-install")
+                                    .form_action()
                                     .primary()
                                     .label("创建并安装")
                                     .disabled(self.download.active)
@@ -2315,12 +2374,13 @@ impl LauncherApp {
                 .cloned()
                 .collect();
             let choices = h_flex()
-                .gap_2()
+                .gap_3()
                 .flex_wrap()
                 .children(latest.into_iter().map(|version| {
                     let id = version.id.clone();
                     let label = version.id.clone();
                     Button::new(format!("instance-pick-{label}"))
+                        .choice_action()
                         .secondary()
                         .label(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2420,12 +2480,11 @@ impl LauncherApp {
                                     .child(div().text_sm().child(format!(
                                         "Minecraft {} · {} · {} · 内存 {}",
                                         instance.version_id,
-                                        instance.loader.as_deref().unwrap_or("Minecraft"),
+                                        instance.loader.as_deref().unwrap_or("标准安装"),
                                         match (is_local, instance.mode) {
-                                            (true, GameDirectoryMode::Isolated) => "本机实例隔离",
+                                            (true, GameDirectoryMode::Isolated) => "本机隔离",
                                             (true, GameDirectoryMode::Shared) => "共享 .minecraft",
-                                            (false, GameDirectoryMode::Isolated) =>
-                                                "实例隔离 + 全局缓存",
+                                            (false, GameDirectoryMode::Isolated) => "实例隔离",
                                             (false, GameDirectoryMode::Shared) => "共享 .minecraft",
                                         },
                                         memory_text
@@ -2437,11 +2496,12 @@ impl LauncherApp {
                             )
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_3()
                                     .flex_wrap()
                                     .justify_end()
                                     .child(
                                         Button::new(format!("instance-select-{select_id}"))
+                                            .compact_action()
                                             .secondary()
                                             .label("选择")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2451,6 +2511,7 @@ impl LauncherApp {
                                     .when(!is_local, |buttons| {
                                         buttons.child(
                                             Button::new(format!("instance-install-{install_id}"))
+                                                .compact_action()
                                                 .secondary()
                                                 .label("安装 / 修复")
                                                 .disabled(self.download.active)
@@ -2461,6 +2522,7 @@ impl LauncherApp {
                                     })
                                     .child(
                                         Button::new(format!("instance-launch-{launch_id}"))
+                                            .compact_action()
                                             .primary()
                                             .label(if is_running { "运行中" } else { "启动" })
                                             .disabled(is_running)
@@ -2471,6 +2533,7 @@ impl LauncherApp {
                                     .when(is_running, |buttons| {
                                         buttons.child(
                                             Button::new(format!("instance-stop-{stop_id}"))
+                                                .compact_action()
                                                 .danger()
                                                 .label("停止")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2480,6 +2543,7 @@ impl LauncherApp {
                                     })
                                     .child(
                                         Button::new(format!("instance-remove-{remove_id}"))
+                                            .compact_action()
                                             .ghost()
                                             .label("移除记录")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2600,7 +2664,7 @@ impl LauncherApp {
                     ))
                     .child(
                         h_flex().child(
-                            Button::new("versions-inline-refresh")
+                            Button::new("versions-inline-refresh").toolbar_action()
                                 .primary()
                                 .label("载入版本列表")
                                 .disabled(self.versions_loading)
@@ -2663,6 +2727,7 @@ impl LauncherApp {
                     )
                     .child(
                         Button::new(format!("version-use-{button_id}"))
+                            .compact_action()
                             .secondary()
                             .label("用于安装")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2680,7 +2745,7 @@ impl LauncherApp {
                             })),
                     )
             });
-            page = page.child(v_flex().w_full().gap_2().children(rows));
+            page = page.child(v_flex().w_full().gap_3().children(rows));
         }
 
         v_flex()
@@ -2734,6 +2799,7 @@ impl LauncherApp {
                     AccountKind::Yggdrasil => success,
                 };
                 let remove_button = Button::new(format!("account-remove-{remove_button_id}"))
+                    .compact_action()
                     .label(if confirming_removal {
                         "确认移除"
                     } else {
@@ -2780,17 +2846,19 @@ impl LauncherApp {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_3()
                             .items_center()
-                            .child(
-                                Button::new(format!("account-activate-{activate_button_id}"))
-                                    .secondary()
-                                    .label(if is_active { "当前" } else { "设为当前" })
-                                    .disabled(is_active)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.activate_account(&activate_id, cx);
-                                    })),
-                            )
+                            .when(!is_active, |row| {
+                                row.child(
+                                    Button::new(format!("account-activate-{activate_button_id}"))
+                                        .compact_action()
+                                        .secondary()
+                                        .label("设为当前")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.activate_account(&activate_id, cx);
+                                        })),
+                                )
+                            })
                             .child(remove_button.on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_account(&remove_id, cx);
                             }))),
@@ -2808,7 +2876,7 @@ impl LauncherApp {
                 h_flex().gap_3().items_end().flex_wrap()
                     .child(labeled_input("玩家名", &self.inputs.offline_name, 240.))
                     .child(
-                        Button::new("account-add-offline")
+                        Button::new("account-add-offline").form_action()
                             .primary()
                             .label("添加离线账户")
                             .on_click(cx.listener(|this, _, _, cx| this.add_offline_account(cx))),
@@ -2828,7 +2896,7 @@ impl LauncherApp {
                             .child(labeled_input("登录名（通常为邮箱）", &self.inputs.ygg_username, 250.))
                             .child(labeled_password_input("密码", &self.inputs.ygg_password, 250.))
                             .child(
-                                Button::new("account-login-yggdrasil")
+                                Button::new("account-login-yggdrasil").form_action()
                                     .primary()
                                     .label("登录 Yggdrasil")
                                     .on_click(cx.listener(|this, _, _, cx| this.start_yggdrasil_login(cx))),
@@ -2875,14 +2943,14 @@ impl LauncherApp {
             .child(
                 h_flex().gap_2()
                     .child(
-                        Button::new("account-login-microsoft")
+                        Button::new("account-login-microsoft").wide_action()
                             .primary()
                             .label("打开浏览器登录 Microsoft")
                             .disabled(!has_client_id)
                             .on_click(cx.listener(|this, _, _, cx| this.start_microsoft_login(cx))),
                     )
                     .child(
-                        Button::new("account-go-settings")
+                        Button::new("account-go-settings").toolbar_action()
                             .secondary()
                             .label("前往设置")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2931,7 +2999,7 @@ impl LauncherApp {
         let java_installations = self.java_installations.clone();
         let java_scan_running = self.java_scan_running;
         let java_scan_completed = self.java_scan_completed;
-        let mut detected_java = v_flex().gap_2();
+        let mut detected_java = v_flex().gap_3();
         if java_scan_running {
             detected_java = detected_java.child(
                 div()
@@ -2988,6 +3056,7 @@ impl LauncherApp {
                         )
                         .child(
                             Button::new(format!("settings-use-java-{index}"))
+                                .inline_action()
                                 .secondary()
                                 .label("填入")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -3047,6 +3116,7 @@ impl LauncherApp {
         });
         let java_disk_button = if java_disk_scan_running {
             Button::new("settings-scan-java-disks")
+                .toolbar_action()
                 .danger()
                 .label("停止全盘扫描")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3054,6 +3124,7 @@ impl LauncherApp {
                 }))
         } else {
             Button::new("settings-scan-java-disks")
+                .toolbar_action()
                 .secondary()
                 .label("全盘扫描 Java")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3062,16 +3133,13 @@ impl LauncherApp {
         };
 
         let java_download_active = self.java_download.active;
-        let mut java_download_buttons = h_flex()
-            .gap_2()
-            .items_center()
-            .flex_wrap()
-            .child(div().text_sm().font_bold().child("下载 Java："));
+        let mut java_download_buttons = h_flex().gap_3().items_center().flex_wrap();
         for major in [8u32, 17, 21, 25] {
             java_download_buttons = java_download_buttons.child(
                 Button::new(format!("settings-download-java-{major}"))
+                    .choice_wide_action()
                     .secondary()
-                    .label(format!("Java {major}"))
+                    .label(format!("下载 Java {major}"))
                     .disabled(java_download_active)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.start_java_download(major, cx);
@@ -3133,6 +3201,7 @@ impl LauncherApp {
                         .when(active, |row| {
                             row.child(
                                 Button::new("settings-cancel-java-download")
+                                    .toolbar_action()
                                     .danger()
                                     .label("取消下载")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3177,9 +3246,11 @@ impl LauncherApp {
         });
 
         let theme_buttons = h_flex()
-            .gap_2()
+            .gap_3()
             .child({
-                let button = Button::new("theme-system").label("跟随系统");
+                let button = Button::new("theme-system")
+                    .choice_action()
+                    .label("跟随系统");
                 let button = if self.settings.theme == ThemePreference::System {
                     button.primary()
                 } else {
@@ -3190,7 +3261,7 @@ impl LauncherApp {
                 }))
             })
             .child({
-                let button = Button::new("theme-light").label("亮色");
+                let button = Button::new("theme-light").choice_action().label("亮色");
                 let button = if self.settings.theme == ThemePreference::Light {
                     button.primary()
                 } else {
@@ -3201,7 +3272,7 @@ impl LauncherApp {
                 }))
             })
             .child({
-                let button = Button::new("theme-dark").label("暗色");
+                let button = Button::new("theme-dark").choice_action().label("暗色");
                 let button = if self.settings.theme == ThemePreference::Dark {
                     button.primary()
                 } else {
@@ -3215,21 +3286,29 @@ impl LauncherApp {
         let settings_card = Self::card(cx)
             .child(div().text_lg().font_bold().child("启动器设置"))
             .child(
-                h_flex().gap_3().items_end().flex_wrap()
-                    .child(labeled_input("全局连接数（1–32）", &self.inputs.concurrency, 190.))
+                v_flex()
+                    .gap_2()
                     .child(
-                        Checkbox::new("settings-bmclapi")
-                            .label("启用 BMCLAPI 文件镜像")
-                            .checked(self.settings.use_bmclapi)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.settings.use_bmclapi = *checked;
-                                cx.notify();
-                            })),
-                    ),
+                        h_flex().gap_3().items_end().flex_wrap()
+                            .child(labeled_input(
+                                "全局连接数（1–32）",
+                                &self.inputs.concurrency,
+                                190.,
+                            ))
+                            .child(
+                                Checkbox::new("settings-bmclapi")
+                                    .label("启用 BMCLAPI 文件镜像")
+                                    .checked(self.settings.use_bmclapi)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.settings.use_bmclapi = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(
+                        "镜像只用于具有可信校验和的文件；失败切回官方源时会显式告警。认证与修改类请求永不经过镜像。",
+                    )),
             )
-            .child(div().text_xs().text_color(muted_fg).child(
-                "镜像只用于具有可信校验和的文件；失败切回官方源时会显式告警。认证与修改类请求永不经过镜像。",
-            ))
             .child(
                 v_flex().gap_2()
                     .child(div().text_sm().font_bold().child("主题"))
@@ -3237,7 +3316,7 @@ impl LauncherApp {
             )
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         h_flex()
                             .gap_3()
@@ -3249,7 +3328,7 @@ impl LauncherApp {
                                 430.,
                             ))
                             .child(
-                                Button::new("settings-browse-root")
+                                Button::new("settings-browse-root").toolbar_action()
                                     .secondary()
                                     .label("选择文件夹…")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3277,10 +3356,10 @@ impl LauncherApp {
                             .child(labeled_input(
                                 "Java 可执行文件或主目录",
                                 &self.inputs.java_path,
-                                430.,
+                                360.,
                             ))
                             .child(
-                                Button::new("settings-browse-java")
+                                Button::new("settings-browse-java").toolbar_action()
                                     .secondary()
                                     .label("选择 Java…")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3288,7 +3367,7 @@ impl LauncherApp {
                                     })),
                             )
                             .child(
-                                Button::new("settings-detect-java")
+                                Button::new("settings-detect-java").toolbar_action()
                                     .secondary()
                                     .label(if java_scan_running {
                                         "检测中…"
@@ -3303,7 +3382,7 @@ impl LauncherApp {
                             .child(java_disk_button)
                             .when(has_java_input, |row| {
                                 row.child(
-                                    Button::new("settings-clear-java")
+                                    Button::new("settings-clear-java").inline_toolbar_action()
                                         .ghost()
                                         .label("清空")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -3319,38 +3398,10 @@ impl LauncherApp {
                     .child(java_hint)
                     .when_some(full_disk_progress, |column, progress| column.child(progress))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("settings-save-java")
-                                    .secondary()
-                                    .label("保存 Java 设置")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("会同时保存其他设置"),
-                            ),
-                    )
-                    .child(java_download_buttons)
-                    .child(
                         div()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child("下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试；不可用时会显式提示回退。"),
-                    )
-                    .when_some(java_download_panel, |column, panel| column.child(panel))
-                    .child(detected_java)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("留空时按版本要求使用 Mojang Runtime 或自动发现系统 Java；Java 17 缺失时回退 Java 21，本机实例同样使用此设置。"),
+                            .child("本机已有实例同样使用此设置；Java 17 缺失时回退 Java 21。"),
                     ),
             )
             .child(
@@ -3362,12 +3413,25 @@ impl LauncherApp {
             )
             .child(
                 h_flex().child(
-                    Button::new("settings-save")
+                    Button::new("settings-save").form_action()
                         .primary()
                         .label("保存并应用")
                         .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
                 ),
             );
+
+        let java_tools_card = Self::card(cx)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_bold().child("Java 下载与本机检测"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "下载源严格按 GraalVM → Zulu → OpenJDK（Temurin）顺序尝试；不可用时会显式提示回退。",
+                    )),
+            )
+            .child(java_download_buttons)
+            .when_some(java_download_panel, |card, panel| card.child(panel))
+            .child(detected_java);
 
         let info_card = Self::card(cx)
             .child(div().font_bold().child("运行信息"))
@@ -3426,6 +3490,7 @@ impl LauncherApp {
                     .w_full()
                     .gap_4()
                     .child(settings_card)
+                    .child(java_tools_card)
                     .child(info_card),
             )
             .into_any_element()
@@ -3552,6 +3617,7 @@ impl LauncherApp {
                 .flex_wrap()
                 .child(
                     Button::new("onboarding-default-root")
+                        .toolbar_action()
                         .secondary()
                         .label("使用默认位置")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3565,6 +3631,7 @@ impl LauncherApp {
                 )
                 .child(
                     Button::new("onboarding-browse-root")
+                        .toolbar_action()
                         .secondary()
                         .label("选择文件夹…")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3573,6 +3640,7 @@ impl LauncherApp {
                 )
                 .child(
                     Button::new("onboarding-complete")
+                        .form_action()
                         .primary()
                         .label("完成并进入启动器")
                         .on_click(
