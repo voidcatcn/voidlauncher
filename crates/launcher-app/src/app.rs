@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::{Radio, RadioGroup};
@@ -57,6 +57,7 @@ pub enum Page {
     Instances,
     Versions,
     Content,
+    Tasks,
     Accounts,
     Settings,
 }
@@ -68,6 +69,7 @@ impl Page {
             Self::Instances => "实例",
             Self::Versions => "版本安装",
             Self::Content => "模组与整合包",
+            Self::Tasks => "任务中心",
             Self::Accounts => "账户",
             Self::Settings => "设置",
         }
@@ -190,6 +192,50 @@ struct RunningView {
     status: GameStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskCategory {
+    Download,
+    Launch,
+    Java,
+    Scan,
+}
+
+impl TaskCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Download => "下载安装",
+            Self::Launch => "游戏启动",
+            Self::Java => "Java 下载",
+            Self::Scan => "Java 扫描",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl TaskOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "已完成",
+            Self::Cancelled => "已取消",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+struct RecentTask {
+    category: TaskCategory,
+    title: String,
+    detail: String,
+    outcome: TaskOutcome,
+    finished_at: chrono::DateTime<Local>,
+}
+
 struct LoaderInstallSelection {
     kind: LoaderKind,
     version: Option<String>,
@@ -289,7 +335,9 @@ pub struct LauncherApp {
     instance_loader_kind: Option<LoaderKind>,
     loader_kind: LoaderKind,
     selected_instance_id: Option<String>,
+    launching: HashMap<String, String>,
     running: HashMap<String, RunningView>,
+    recent_tasks: Vec<RecentTask>,
     download: DownloadUi,
     notice: Option<Notice>,
     pending_account_removal: Option<String>,
@@ -505,7 +553,9 @@ impl LauncherApp {
             instance_loader_kind: None,
             loader_kind: LoaderKind::Fabric,
             selected_instance_id,
+            launching: HashMap::new(),
             running: HashMap::new(),
+            recent_tasks: Vec::new(),
             download: DownloadUi::default(),
             notice: None,
             pending_account_removal: None,
@@ -538,6 +588,38 @@ impl LauncherApp {
             kind,
             text: text.into(),
         });
+    }
+
+    fn active_task_count(&self) -> usize {
+        usize::from(self.download.active)
+            + usize::from(self.java_download.active)
+            + usize::from(self.java_disk_scan_running)
+            + self.launching.len()
+            + self
+                .running
+                .values()
+                .filter(|view| view.status == GameStatus::Running)
+                .count()
+    }
+
+    fn record_recent_task(
+        &mut self,
+        category: TaskCategory,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        outcome: TaskOutcome,
+    ) {
+        self.recent_tasks.insert(
+            0,
+            RecentTask {
+                category,
+                title: title.into(),
+                detail: detail.into(),
+                outcome,
+                finished_at: Local::now(),
+            },
+        );
+        self.recent_tasks.truncate(40);
     }
 
     fn handle_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
@@ -575,6 +657,7 @@ impl LauncherApp {
                 instance_id,
                 result,
             } => {
+                let task_label = self.download.task_label.clone();
                 self.download.active = false;
                 self.download.paused = false;
                 self.download.cancelling = false;
@@ -584,12 +667,40 @@ impl LauncherApp {
                 match result {
                     Ok(InstanceInstallOutcome { installed, loader }) => {
                         if let Some(loader) = loader {
+                            let detail = format!(
+                                "{} {} 安装完成",
+                                loader.kind.label(),
+                                loader.loader_version
+                            );
                             match self.apply_installed_loader(&instance_id, loader) {
-                                Ok(notice) => self.set_notice(NoticeKind::Success, notice),
-                                Err(error) => self.set_notice(NoticeKind::Error, error),
+                                Ok(notice) => {
+                                    self.record_recent_task(
+                                        TaskCategory::Download,
+                                        task_label,
+                                        detail,
+                                        TaskOutcome::Completed,
+                                    );
+                                    self.set_notice(NoticeKind::Success, notice);
+                                }
+                                Err(error) => {
+                                    self.record_recent_task(
+                                        TaskCategory::Download,
+                                        task_label,
+                                        error.clone(),
+                                        TaskOutcome::Failed,
+                                    );
+                                    self.set_notice(NoticeKind::Error, error);
+                                }
                             }
                         } else {
+                            let detail = format!("{} 安装完成", installed.version_id);
                             self.selected_instance_id = Some(instance_id);
+                            self.record_recent_task(
+                                TaskCategory::Download,
+                                task_label,
+                                detail,
+                                TaskOutcome::Completed,
+                            );
                             self.set_notice(
                                 NoticeKind::Success,
                                 format!("{} 安装完成，可以启动", installed.version_id),
@@ -597,10 +708,23 @@ impl LauncherApp {
                         }
                     }
                     Err(TaskError::Cancelled) => {
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            "下载已取消，已保留临时分片以便续传",
+                            TaskOutcome::Cancelled,
+                        );
                         self.set_notice(NoticeKind::Info, "下载已取消，已保留临时分片以便下次续传")
                     }
                     Err(TaskError::Message(error)) => {
-                        self.set_notice(NoticeKind::Error, format!("安装失败：{error}"))
+                        let detail = format!("安装失败：{error}");
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            detail.clone(),
+                            TaskOutcome::Failed,
+                        );
+                        self.set_notice(NoticeKind::Error, detail)
                     }
                 }
             }
@@ -608,6 +732,7 @@ impl LauncherApp {
                 instance_id,
                 result,
             } => {
+                let task_label = self.download.task_label.clone();
                 self.download.active = false;
                 self.download.paused = false;
                 self.download.cancelling = false;
@@ -615,15 +740,51 @@ impl LauncherApp {
                 self.download.stage = None;
                 self.download.last_progress_notify = None;
                 match result {
-                    Ok(installed) => match self.apply_installed_loader(&instance_id, installed) {
-                        Ok(notice) => self.set_notice(NoticeKind::Success, notice),
-                        Err(error) => self.set_notice(NoticeKind::Error, error),
-                    },
+                    Ok(installed) => {
+                        let detail = format!(
+                            "{} {} 安装完成",
+                            installed.kind.label(),
+                            installed.loader_version
+                        );
+                        match self.apply_installed_loader(&instance_id, installed) {
+                            Ok(notice) => {
+                                self.record_recent_task(
+                                    TaskCategory::Download,
+                                    task_label,
+                                    detail,
+                                    TaskOutcome::Completed,
+                                );
+                                self.set_notice(NoticeKind::Success, notice);
+                            }
+                            Err(error) => {
+                                self.record_recent_task(
+                                    TaskCategory::Download,
+                                    task_label,
+                                    error.clone(),
+                                    TaskOutcome::Failed,
+                                );
+                                self.set_notice(NoticeKind::Error, error);
+                            }
+                        }
+                    }
                     Err(TaskError::Cancelled) => {
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            "加载器安装已取消",
+                            TaskOutcome::Cancelled,
+                        );
                         self.set_notice(NoticeKind::Info, "加载器安装已取消，原实例版本保持不变");
                     }
                     Err(TaskError::Message(error)) => {
-                        self.set_notice(NoticeKind::Error, format!("加载器安装失败：{error}"));
+                        let detail = format!("加载器安装失败：{error}");
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            detail.clone(),
+                            TaskOutcome::Failed,
+                        );
+                        self.set_notice(NoticeKind::Error, detail);
                     }
                 }
             }
@@ -684,6 +845,7 @@ impl LauncherApp {
                 }
             }
             UiEvent::ContentInstallFinished { project_id, result } => {
+                let task_label = self.download.task_label.clone();
                 self.download.active = false;
                 self.download.paused = false;
                 self.download.cancelling = false;
@@ -695,25 +857,42 @@ impl LauncherApp {
                 }
                 match result {
                     Ok(outcome) => {
-                        self.set_notice(
-                            NoticeKind::Success,
-                            format!(
-                                "{} {} 安装完成：下载 {} 个文件，解压 {} 个覆盖文件",
-                                outcome.project_title,
-                                outcome.version_name,
-                                outcome.downloaded_files,
-                                outcome.extracted_overrides
-                            ),
+                        let detail = format!(
+                            "{} {} 安装完成：下载 {} 个文件，解压 {} 个覆盖文件",
+                            outcome.project_title,
+                            outcome.version_name,
+                            outcome.downloaded_files,
+                            outcome.extracted_overrides
                         );
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            detail.clone(),
+                            TaskOutcome::Completed,
+                        );
+                        self.set_notice(NoticeKind::Success, detail);
                     }
                     Err(TaskError::Cancelled) => {
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            "内容下载已取消，已保留临时分片以便续传",
+                            TaskOutcome::Cancelled,
+                        );
                         self.set_notice(
                             NoticeKind::Info,
                             "内容下载已取消，已保留临时分片以便下次续传",
                         );
                     }
                     Err(TaskError::Message(error)) => {
-                        self.set_notice(NoticeKind::Error, format!("内容安装失败：{error}"));
+                        let detail = format!("内容安装失败：{error}");
+                        self.record_recent_task(
+                            TaskCategory::Download,
+                            task_label,
+                            detail.clone(),
+                            TaskOutcome::Failed,
+                        );
+                        self.set_notice(NoticeKind::Error, detail);
                     }
                 }
             }
@@ -743,57 +922,120 @@ impl LauncherApp {
             UiEvent::GameStarted {
                 instance_id,
                 result,
-            } => match result {
-                Ok(game) => {
-                    self.running.insert(
-                        instance_id.clone(),
-                        RunningView {
-                            game,
-                            status: GameStatus::Running,
-                        },
-                    );
-                    self.selected_instance_id = Some(instance_id.clone());
-                    if let Some(record) = self
-                        .instances
-                        .instances
-                        .iter_mut()
-                        .find(|instance| instance.id == instance_id)
-                    {
-                        record.last_played_at = Some(Utc::now());
+            } => {
+                self.launching.remove(&instance_id);
+                let instance_name = self
+                    .instances
+                    .get(&instance_id)
+                    .map(|instance| instance.name.clone())
+                    .unwrap_or_else(|| instance_id.clone());
+                match result {
+                    Ok(game) => {
+                        let pid = game.pid;
+                        self.running.insert(
+                            instance_id.clone(),
+                            RunningView {
+                                game,
+                                status: GameStatus::Running,
+                            },
+                        );
+                        self.selected_instance_id = Some(instance_id.clone());
+                        if let Some(record) = self
+                            .instances
+                            .instances
+                            .iter_mut()
+                            .find(|instance| instance.id == instance_id)
+                        {
+                            record.last_played_at = Some(Utc::now());
+                        }
+                        if let Err(error) =
+                            save_instances(self.paths.instances_file(), &self.instances)
+                        {
+                            tracing::warn!(%error, "failed to persist last played instance");
+                        }
+                        let detail = pid.map_or_else(
+                            || "游戏进程已启动".to_owned(),
+                            |pid| format!("游戏进程已启动（PID {pid}）"),
+                        );
+                        self.record_recent_task(
+                            TaskCategory::Launch,
+                            format!("启动 {instance_name}"),
+                            detail,
+                            TaskOutcome::Completed,
+                        );
+                        self.set_notice(NoticeKind::Success, "Minecraft 已启动");
                     }
-                    if let Err(error) = save_instances(self.paths.instances_file(), &self.instances)
-                    {
-                        tracing::warn!(%error, "failed to persist last played instance");
+                    Err(error) => {
+                        let detail = format!("启动失败：{error}");
+                        self.record_recent_task(
+                            TaskCategory::Launch,
+                            format!("启动 {instance_name}"),
+                            detail.clone(),
+                            TaskOutcome::Failed,
+                        );
+                        self.set_notice(NoticeKind::Error, detail);
                     }
-                    self.set_notice(NoticeKind::Success, "Minecraft 已启动");
                 }
-                Err(error) => self.set_notice(NoticeKind::Error, format!("启动失败：{error}")),
-            },
+            }
             UiEvent::GameStatus {
                 instance_id,
                 status,
             } => {
+                let was_running = self
+                    .running
+                    .get(&instance_id)
+                    .is_some_and(|view| view.status == GameStatus::Running);
                 if let Some(view) = self.running.get_mut(&instance_id) {
                     view.status = status.clone();
-                    match status {
-                        GameStatus::Exited { code, success } => {
-                            if success {
-                                self.set_notice(NoticeKind::Info, "游戏已正常退出");
-                            } else {
-                                self.set_notice(
-                                    NoticeKind::Error,
-                                    format!(
-                                        "游戏异常退出，退出码：{}",
-                                        code.map_or("未知".into(), |value| value.to_string())
-                                    ),
-                                );
-                            }
+                }
+                let instance_name = self
+                    .instances
+                    .get(&instance_id)
+                    .map(|instance| instance.name.clone())
+                    .unwrap_or(instance_id);
+                match status {
+                    GameStatus::Exited { code, success } => {
+                        let code_text =
+                            code.map_or_else(|| "未知".to_owned(), |value| value.to_string());
+                        let detail = if success {
+                            format!("游戏已退出（退出码 {code_text}）")
+                        } else {
+                            format!("游戏异常退出（退出码 {code_text}）")
+                        };
+                        if was_running {
+                            self.record_recent_task(
+                                TaskCategory::Launch,
+                                format!("运行 {instance_name}"),
+                                detail,
+                                if success {
+                                    TaskOutcome::Completed
+                                } else {
+                                    TaskOutcome::Failed
+                                },
+                            );
                         }
-                        GameStatus::Failed(error) => {
-                            self.set_notice(NoticeKind::Error, format!("游戏进程失败：{error}"));
+                        if success {
+                            self.set_notice(NoticeKind::Info, "游戏已正常退出");
+                        } else {
+                            self.set_notice(
+                                NoticeKind::Error,
+                                format!("游戏异常退出，退出码：{code_text}"),
+                            );
                         }
-                        GameStatus::Running => {}
                     }
+                    GameStatus::Failed(error) => {
+                        let detail = format!("游戏进程失败：{error}");
+                        if was_running {
+                            self.record_recent_task(
+                                TaskCategory::Launch,
+                                format!("运行 {instance_name}"),
+                                detail.clone(),
+                                TaskOutcome::Failed,
+                            );
+                        }
+                        self.set_notice(NoticeKind::Error, detail);
+                    }
+                    GameStatus::Running => {}
                 }
             }
             UiEvent::MinecraftFolderPicked(path) => {
@@ -831,13 +1073,34 @@ impl LauncherApp {
                 self.java_disk_scan_current = None;
                 self.java_disk_scan_cancel = None;
                 if let Some(error) = error {
+                    let detail = format!("扫描失败：{error}");
+                    self.record_recent_task(
+                        TaskCategory::Scan,
+                        "全盘 Java 扫描",
+                        detail,
+                        TaskOutcome::Failed,
+                    );
                     self.set_notice(NoticeKind::Error, format!("全盘 Java 扫描失败：{error}"));
                 } else if cancelled {
+                    let detail = format!("扫描已取消，已检查 {scanned_directories} 个目录");
+                    self.record_recent_task(
+                        TaskCategory::Scan,
+                        "全盘 Java 扫描",
+                        detail,
+                        TaskOutcome::Cancelled,
+                    );
                     self.set_notice(
                         NoticeKind::Info,
                         format!("全盘扫描已取消，已检查 {scanned_directories} 个目录"),
                     );
                 } else {
+                    let detail = format!("检查 {scanned_directories} 个目录，识别 {found} 个 Java");
+                    self.record_recent_task(
+                        TaskCategory::Scan,
+                        "全盘 Java 扫描",
+                        detail,
+                        TaskOutcome::Completed,
+                    );
                     self.set_notice(
                         NoticeKind::Success,
                         format!(
@@ -850,6 +1113,7 @@ impl LauncherApp {
                 self.apply_java_download_event(event);
             }
             UiEvent::JavaDownloadFinished { major, result } => {
+                let task_title = format!("Java {major} 下载");
                 self.java_download.active = false;
                 self.java_download.cancel = None;
                 match result {
@@ -866,11 +1130,28 @@ impl LauncherApp {
                         if let Err(error) =
                             save_settings(self.paths.settings_file(), &self.settings)
                         {
+                            let detail = format!(
+                                "Java {major} 下载完成（{source}），但默认 Java 保存失败：{error}"
+                            );
+                            self.record_recent_task(
+                                TaskCategory::Java,
+                                task_title,
+                                detail,
+                                TaskOutcome::Completed,
+                            );
                             self.set_notice(
                                 NoticeKind::Error,
                                 format!("Java 已下载，但默认 Java 保存失败：{error}"),
                             );
                         } else {
+                            let detail =
+                                format!("Java {major} 下载完成（{source}），已设为默认 Java");
+                            self.record_recent_task(
+                                TaskCategory::Java,
+                                task_title,
+                                detail,
+                                TaskOutcome::Completed,
+                            );
                             self.set_notice(
                                 NoticeKind::Success,
                                 format!("Java {major} 下载完成（{source}），已设为默认 Java"),
@@ -880,11 +1161,23 @@ impl LauncherApp {
                     Err(TaskError::Cancelled) => {
                         self.java_download.stage = "下载已取消".into();
                         self.java_download.recent.push("下载已取消".into());
+                        self.record_recent_task(
+                            TaskCategory::Java,
+                            task_title,
+                            "Java 下载已取消",
+                            TaskOutcome::Cancelled,
+                        );
                         self.set_notice(NoticeKind::Info, "Java 下载已取消");
                     }
                     Err(TaskError::Message(error)) => {
                         self.java_download.stage = "下载失败".into();
                         self.java_download.recent.push(format!("下载失败：{error}"));
+                        self.record_recent_task(
+                            TaskCategory::Java,
+                            task_title,
+                            format!("Java 下载失败：{error}"),
+                            TaskOutcome::Failed,
+                        );
                         self.set_notice(NoticeKind::Error, format!("Java 下载失败：{error}"));
                     }
                 }
@@ -1888,7 +2181,14 @@ impl LauncherApp {
             cx.notify();
             return;
         }
+        if self.launching.contains_key(instance_id) {
+            self.set_notice(NoticeKind::Info, "该实例正在启动");
+            cx.notify();
+            return;
+        }
 
+        self.launching
+            .insert(instance_id.to_owned(), instance.name.clone());
         self.set_notice(NoticeKind::Info, "正在准备认证与启动参数…");
         let services = self.services.clone();
         let settings = self.settings.clone();
@@ -2934,7 +3234,7 @@ impl LauncherApp {
                 )
             })
             .unwrap_or_else(|| "尚未登录".into());
-        let download_text = if self.download.active {
+        let task_text = if self.download.active {
             if self.download.cancelling {
                 "正在取消任务".to_owned()
             } else if self.download.paused {
@@ -2949,6 +3249,18 @@ impl LauncherApp {
                     self.download.progress.completed_files, self.download.progress.total_files
                 )
             }
+        } else if self.java_download.active {
+            self.java_download.stage.clone()
+        } else if self.java_disk_scan_running {
+            if self.java_disk_scan_inspecting {
+                "正在验证候选 Java".to_owned()
+            } else {
+                "正在全盘扫描 Java".to_owned()
+            }
+        } else if let Some(name) = self.launching.values().next() {
+            format!("正在启动 {name}")
+        } else if self.active_task_count() > 0 {
+            format!("{} 个游戏运行中", self.active_task_count())
         } else {
             "没有进行中的任务".to_owned()
         };
@@ -3021,6 +3333,7 @@ impl LauncherApp {
                         self.page,
                         cx,
                     ),
+                    item("任务中心", IconName::Loader, Page::Tasks, self.page, cx),
                     item("账户", IconName::CircleUser, Page::Accounts, self.page, cx),
                     item("设置", IconName::Settings, Page::Settings, self.page, cx),
                 ])),
@@ -3032,12 +3345,7 @@ impl LauncherApp {
                         .gap_2()
                         .child(div().text_xs().text_color(sidebar_muted).child("当前账户"))
                         .child(div().text_sm().font_bold().child(active_account))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(sidebar_muted)
-                                .child(download_text),
-                        ),
+                        .child(div().text_xs().text_color(sidebar_muted).child(task_text)),
                 ),
             );
         div()
@@ -3300,6 +3608,379 @@ impl LauncherApp {
         )
     }
 
+    fn render_java_download_task(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let primary = cx.theme().primary;
+        let major = self.java_download.major.unwrap_or(self.java_download_major);
+        let cancelling = self.java_download.stage.starts_with("正在取消");
+        let title = if cancelling {
+            format!("正在取消 Java {major} 下载…")
+        } else {
+            format!("Java {major} 下载")
+        };
+        let mut subtitle = self.java_download.stage.clone();
+        if let Some(source) = self.java_download.source {
+            subtitle.push_str(&format!(" · {}", source.label()));
+        }
+        if self.java_download.downloaded > 0 {
+            subtitle.push_str(&format!(
+                " · {}",
+                format_bytes(self.java_download.downloaded)
+            ));
+            if let Some(total) = self.java_download.total.filter(|total| *total > 0) {
+                subtitle.push_str(&format!(" / {}", format_bytes(total)));
+            }
+        }
+        let fraction = self
+            .java_download
+            .total
+            .filter(|total| *total > 0)
+            .map(|total| (self.java_download.downloaded as f32 / total as f32).clamp(0.0, 1.0))
+            .map(|fraction| {
+                if self.java_download.downloaded > 0 {
+                    fraction.max(0.004)
+                } else {
+                    0.0
+                }
+            });
+        let mut card = Self::card(cx).child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().font_bold().child(title))
+                        .child(div().text_sm().text_color(muted_fg).child(subtitle)),
+                )
+                .child(
+                    Button::new("tasks-cancel-java-download")
+                        .toolbar_action()
+                        .danger()
+                        .label("取消")
+                        .disabled(cancelling)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_java_download(cx))),
+                ),
+        );
+        if let Some(fraction) = fraction.filter(|_| !cancelling) {
+            card = card.child(
+                div()
+                    .w_full()
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(border)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(relative(fraction))
+                            .h_full()
+                            .rounded_full()
+                            .bg(primary),
+                    ),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn render_java_scan_task(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let cancelling = self
+            .java_disk_scan_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+        let title = if cancelling {
+            "正在停止全盘 Java 扫描…"
+        } else if self.java_disk_scan_inspecting {
+            "正在验证候选 Java"
+        } else {
+            "正在全盘扫描 Java"
+        };
+        let mut detail = format!(
+            "已检查 {} 个目录 · 候选 {} 个",
+            self.java_disk_scan_directories, self.java_disk_scan_candidates
+        );
+        if let Some(current) = self.java_disk_scan_current.as_deref() {
+            let current = shorten_path(current);
+            if !current.is_empty() {
+                detail.push_str(&format!(" · {current}"));
+            }
+        }
+        Self::card(cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().font_bold().child(title))
+                            .child(div().text_sm().text_color(muted_fg).child(detail)),
+                    )
+                    .child(
+                        Button::new("tasks-cancel-java-scan")
+                            .toolbar_action()
+                            .danger()
+                            .label("停止扫描")
+                            .disabled(cancelling)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_full_disk_java_scan(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_tasks(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let muted = cx.theme().muted;
+        let border = cx.theme().border;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let active_count = self.active_task_count();
+        let recent_count = self.recent_tasks.len();
+
+        let header = Self::card(cx).child(
+            v_flex()
+                .gap_1()
+                .child(div().text_lg().font_bold().child("任务概览"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted_fg)
+                        .child(format!("进行中 {active_count} 项 · 最近记录 {recent_count} 项")),
+                )
+                .child(div().text_xs().text_color(muted_fg).child(
+                    "下载、加载器安装、Java 下载与扫描、游戏启动和运行状态集中显示；历史记录仅在本次会话保留。",
+                )),
+        );
+        let mut page = v_flex()
+            .w_full()
+            .gap_5()
+            .child(reveal("tasks-header", 20, header));
+        let mut active_cards = Vec::<AnyElement>::new();
+        if let Some(download_card) = self.render_download_card(cx) {
+            active_cards.push(download_card);
+        }
+        if self.java_download.active {
+            let card = self.render_java_download_task(cx);
+            active_cards.push(reveal("task-active-java-download", 50, card));
+        }
+        if self.java_disk_scan_running {
+            let card = self.render_java_scan_task(cx);
+            active_cards.push(reveal("task-active-java-scan", 60, card));
+        }
+
+        let mut launching = self
+            .launching
+            .iter()
+            .map(|(instance_id, name)| (instance_id.clone(), name.clone()))
+            .collect::<Vec<_>>();
+        launching.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        for (index, (instance_id, name)) in launching.into_iter().enumerate() {
+            let card = Self::card(cx).child(
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .child(div().size(px(10.)).rounded_full().bg(primary))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().font_bold().child(format!("{name} 启动中")))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child("正在准备认证、版本元数据与启动参数…"),
+                            ),
+                    ),
+            );
+            active_cards.push(reveal(
+                format!("task-launching-{instance_id}"),
+                70 + (index as u64 * 10).min(50),
+                card,
+            ));
+        }
+
+        let mut running_games = self
+            .running
+            .iter()
+            .filter(|(_, view)| view.status == GameStatus::Running)
+            .map(|(instance_id, view)| {
+                (
+                    instance_id.clone(),
+                    view.game.pid,
+                    view.game.version_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        running_games.sort_by(|left, right| left.0.cmp(&right.0));
+        for (index, (instance_id, pid, version_id)) in running_games.into_iter().enumerate() {
+            let name = self
+                .instances
+                .get(&instance_id)
+                .map(|instance| instance.name.clone())
+                .unwrap_or_else(|| instance_id.clone());
+            let pid_text = pid.map_or_else(|| "PID 未知".to_owned(), |pid| format!("PID {pid}"));
+            let detail = format!("{version_id} · {pid_text}");
+            let stop_id = instance_id.clone();
+            let card = Self::card(cx).child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .items_center()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().size(px(10.)).rounded_full().bg(success))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(div().font_bold().child(format!("{name} 运行中")))
+                                    .child(div().text_sm().text_color(muted_fg).child(detail)),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("task-stop-game-{instance_id}"))
+                            .toolbar_action()
+                            .danger()
+                            .label("停止")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_instance(&stop_id, cx);
+                            })),
+                    ),
+            );
+            active_cards.push(reveal(
+                format!("task-running-{instance_id}"),
+                80 + (index as u64 * 10).min(40),
+                card,
+            ));
+        }
+
+        if active_cards.is_empty() {
+            page = page.child(reveal(
+                "tasks-active-empty",
+                40,
+                Self::card(cx).child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().font_bold().child("当前没有进行中的任务"))
+                        .child(div().text_sm().text_color(muted_fg).child(
+                            "开始下载、安装加载器、下载 Java、全盘扫描 Java 或启动游戏后，任务会出现在这里。",
+                        )),
+                ),
+            ));
+        } else {
+            page = page.child(
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_bold()
+                            .text_color(muted_fg)
+                            .child("进行中"),
+                    )
+                    .children(active_cards),
+            );
+        }
+
+        if !self.recent_tasks.is_empty() {
+            let display_count = self.recent_tasks.len();
+            let rows = self
+                .recent_tasks
+                .iter()
+                .map(|task| {
+                    let outcome_color = match task.outcome {
+                        TaskOutcome::Completed => success,
+                        TaskOutcome::Cancelled => muted_fg,
+                        TaskOutcome::Failed => danger,
+                    };
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .justify_between()
+                        .gap_4()
+                        .p_4()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(muted)
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    h_flex()
+                                        .gap_3()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(div().font_bold().child(task.title.clone()))
+                                        .child(status_badge(task.outcome.label(), outcome_color)),
+                                )
+                                .child(div().text_sm().text_color(muted_fg).child(format!(
+                                    "{} · {}",
+                                    task.category.label(),
+                                    task.detail
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_shrink_0()
+                                .child(task.finished_at.format("%m-%d %H:%M:%S").to_string()),
+                        )
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            page = page.child(reveal(
+                "tasks-recent",
+                130,
+                Self::card(cx)
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_lg().font_bold().child("最近任务"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child(format!("本次会话最近 {display_count} 项任务记录")),
+                            ),
+                    )
+                    .child(v_flex().gap_3().children(rows)),
+            ));
+        }
+
+        v_flex()
+            .id("tasks-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_5()
+            .child(page)
+            .into_any_element()
+    }
+
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let page_key = self.page.title();
         let is_home = self.page == Page::Home;
@@ -3308,6 +3989,7 @@ impl LauncherApp {
             Page::Instances => self.render_instances(cx),
             Page::Versions => self.render_versions(cx),
             Page::Content => self.render_content(cx),
+            Page::Tasks => self.render_tasks(cx),
             Page::Accounts => self.render_accounts(cx),
             Page::Settings => self.render_settings(cx),
         };
@@ -3344,9 +4026,12 @@ impl LauncherApp {
             .and_then(|id| self.running.get(id))
             .map(|view| view.status.clone());
         let selected_running = running == Some(GameStatus::Running);
+        let selected_launching = selected_id
+            .as_deref()
+            .is_some_and(|id| self.launching.contains_key(id));
         let has_account = active_account.is_some();
         let has_instance = selected_id.is_some();
-        let can_launch = has_account && has_instance && !selected_running;
+        let can_launch = has_account && has_instance && !selected_running && !selected_launching;
         let account_name = active_account
             .as_ref()
             .map(|account| account.username.clone())
@@ -3432,6 +4117,7 @@ impl LauncherApp {
                     let option_id = instance.id.clone();
                     let select_id = instance.id.clone();
                     let is_current = selected_id.as_deref() == Some(instance.id.as_str());
+                    let is_launching = self.launching.contains_key(&instance.id);
                     let detail = format!(
                         "Minecraft {} · {}",
                         instance.version_id,
@@ -3464,7 +4150,10 @@ impl LauncherApp {
                                 .items_center()
                                 .gap_2()
                                 .child(div().min_w_0().flex_1().font_bold().child(instance.name))
-                                .when(is_current, |row| row.child(status_badge("当前", primary))),
+                                .when(is_current, |row| row.child(status_badge("当前", primary)))
+                                .when(is_launching, |row| {
+                                    row.child(status_badge("启动中", primary))
+                                }),
                         )
                         .child(div().text_xs().text_color(muted_fg).child(detail))
                         .into_any_element()
@@ -3879,6 +4568,7 @@ impl LauncherApp {
                 .get(&instance.id)
                 .map(|view| view.status.clone());
             let is_running = status == Some(GameStatus::Running);
+            let is_launching = self.launching.contains_key(&instance.id);
             let remove_id = instance.id.clone();
             let select_id = instance.id.clone();
             let install_id = instance.id.clone();
@@ -3957,6 +4647,9 @@ impl LauncherApp {
                                         .when(is_local, |row| {
                                             row.child(status_badge("本机", success))
                                         })
+                                        .when(is_launching, |row| {
+                                            row.child(status_badge("启动中", primary))
+                                        })
                                         .when_some(status.clone(), |row, status| {
                                             let (text, color) = match status {
                                                 GameStatus::Running => ("运行中", success),
@@ -4021,7 +4714,7 @@ impl LauncherApp {
                                         .compact_action()
                                         .primary()
                                         .label("启动")
-                                        .disabled(is_running)
+                                        .disabled(is_running || is_launching)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.launch_instance(&launch_id, cx);
                                         })),
