@@ -259,7 +259,7 @@ fn directory_has_entries(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-fn select_discovered_java(
+pub(crate) fn select_discovered_java(
     installations: &[JavaInstallation],
     required_major: u32,
 ) -> Option<&JavaInstallation> {
@@ -573,8 +573,15 @@ pub fn build_launch_plan(
         .as_ref()
         .and_then(|config| config.client.as_ref())
     {
-        let logging_path = layout.logging_file(&metadata.id);
-        if logging_path.is_file() {
+        let own_logging = layout.logging_file(&metadata.id);
+        let logging_path = own_logging.is_file().then_some(own_logging).or_else(|| {
+            metadata
+                .jar
+                .as_deref()
+                .map(|jar_id| layout.logging_file(jar_id))
+                .filter(|path| path.is_file())
+        });
+        if let Some(logging_path) = logging_path {
             let logging_arg = logging
                 .argument
                 .replace("${path}", &logging_path.to_string_lossy());
@@ -1142,5 +1149,133 @@ mod tests {
         assert_eq!(metadata.asset_index.expect("asset index").id, "5");
         assert!(metadata.arguments.expect("arguments").game.len() >= 2);
         assert_eq!(metadata.libraries.len(), 2);
+    }
+
+    #[test]
+    fn resolves_forge_placeholders_and_merged_launch_arguments() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout = ContentLayout::isolated(temp.path(), temp.path().join("game"));
+        let parent_dir = layout.version_dir("1.20.1");
+        let child_dir = layout.version_dir("1.20.1-forge-47.4.5");
+        std::fs::create_dir_all(&parent_dir).expect("parent dir");
+        std::fs::create_dir_all(&child_dir).expect("child dir");
+        std::fs::write(
+            parent_dir.join("1.20.1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "1.20.1",
+                "type": "release",
+                "mainClass": "net.minecraft.client.main.Main",
+                "assetIndex": {
+                    "id": "5",
+                    "sha1": "0000000000000000000000000000000000000000",
+                    "url": "https://example.invalid/index.json"
+                },
+                "arguments": {
+                    "game": ["--username", "${auth_player_name}"],
+                    "jvm": [
+                        "-Djava.library.path=${natives_directory}",
+                        "-cp",
+                        "${classpath}"
+                    ]
+                },
+                "logging": {
+                    "client": {
+                        "argument": "-Dlog4j.configurationFile=${path}",
+                        "file": {
+                            "id": "logging.xml",
+                            "sha1": "0000000000000000000000000000000000000000",
+                            "size": 1,
+                            "url": "https://example.invalid/logging.xml"
+                        }
+                    }
+                },
+                "libraries": [{ "name": "org.example:parent:1.0" }]
+            }))
+            .expect("parent json"),
+        )
+        .expect("write parent json");
+        std::fs::write(layout.logging_file("1.20.1"), b"<log4j/>").expect("write logging config");
+        std::fs::write(
+            child_dir.join("1.20.1-forge-47.4.5.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "1.20.1-forge-47.4.5",
+                "type": "release",
+                "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "inheritsFrom": "1.20.1",
+                "arguments": {
+                    "game": ["--launchTarget", "forgeclient"],
+                    "jvm": [
+                        "-DlibraryDirectory=${library_directory}",
+                        "-DignoreList=${version_name}.jar",
+                        "-p",
+                        "${library_directory}/cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2.jar${classpath_separator}${library_directory}/cpw/mods/securejarhandler/2.1.10/securejarhandler-2.1.10.jar"
+                    ]
+                },
+                "libraries": [{ "name": "org.example:parent:2.0" }]
+            }))
+            .expect("child json"),
+        )
+        .expect("write child json");
+
+        let metadata = LaunchService::load_installed_metadata(&layout, "1.20.1-forge-47.4.5")
+            .expect("resolve metadata");
+        let session = AuthSession {
+            account_id: "test".into(),
+            username: "Player".into(),
+            uuid: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            access_token: "token".into(),
+            user_type: "msa".into(),
+            xuid: None,
+            client_id: None,
+            authlib_server: None,
+            expires_at: None,
+            persisted: true,
+        };
+        let plan = build_launch_plan(
+            &metadata,
+            &layout,
+            &session,
+            &LaunchOptions::default(),
+            Path::new("/usr/bin/java"),
+            &platform(),
+            None,
+            temp.path().join("launch.log"),
+        )
+        .expect("forge plan");
+
+        let library_directory = layout.libraries_dir().to_string_lossy().into_owned();
+        assert!(
+            plan.args
+                .iter()
+                .any(|arg| arg == &format!("-DlibraryDirectory={library_directory}"))
+        );
+        assert!(
+            plan.args
+                .iter()
+                .any(|arg| arg.contains("bootstraplauncher-1.1.2.jar")
+                    && arg.contains("securejarhandler-2.1.10.jar")
+                    && arg.contains(':'))
+        );
+        assert!(
+            plan.args
+                .windows(2)
+                .any(|pair| pair == ["--launchTarget", "forgeclient"])
+        );
+        assert!(
+            plan.args
+                .iter()
+                .any(|arg| arg == "-DignoreList=1.20.1-forge-47.4.5.jar")
+        );
+        let expected_logging = format!(
+            "-Dlog4j.configurationFile={}",
+            layout.logging_file("1.20.1").to_string_lossy()
+        );
+        assert!(plan.args.iter().any(|arg| arg == &expected_logging));
+        assert!(plan.args.iter().all(|arg| !arg.contains("${")));
+        assert!(
+            plan.args
+                .iter()
+                .any(|arg| { arg.contains("org/example/parent/2.0/parent-2.0.jar") })
+        );
     }
 }

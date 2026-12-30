@@ -24,12 +24,12 @@ use launcher_core::{
     ContentInstallOutcome, ContentInstallRequest, ContentKind, ContentLayout, ContentProject,
     ContentSearchMode, ContentSearchResult, ContentSource, CoreError, DownloadControl,
     DownloadEvent, DownloadProgress, DownloadedJava, GameDirectoryMode, GameStatus, InstallRequest,
-    InstalledVersion, InstanceRecord, InstanceSource, InstancesFile, JavaDownloadEvent,
-    JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService, LauncherServices,
-    LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
-    discover_local_versions, effective_microsoft_client_id, merge_content_results,
-    normalize_modrinth_loader, resolve_instance_minecraft_version, save_accounts, save_instances,
-    save_settings, skin, split_arguments,
+    InstalledLoader, InstalledVersion, InstanceRecord, InstanceSource, InstancesFile,
+    JavaDownloadEvent, JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService,
+    LauncherServices, LoaderInstallRequest, LoaderKind, LocalVersion, RunningGame, ThemePreference,
+    VersionManifest, VersionSummary, discover_local_versions, effective_microsoft_client_id,
+    merge_content_results, normalize_modrinth_loader, resolve_instance_minecraft_version,
+    save_accounts, save_instances, save_settings, skin, split_arguments,
 };
 use launcher_platform::{
     AppPaths, ArchKind, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress,
@@ -97,6 +97,7 @@ struct FormInputs {
     java_path: Entity<InputState>,
     memory: Entity<InputState>,
     jvm_args: Entity<InputState>,
+    loader_version: Entity<InputState>,
     offline_name: Entity<InputState>,
     ygg_server: Entity<InputState>,
     ygg_username: Entity<InputState>,
@@ -172,6 +173,7 @@ struct DownloadUi {
     cancelling: bool,
     control: Option<DownloadControl>,
     progress: DownloadProgress,
+    stage: Option<String>,
     task_label: String,
     recent: Vec<String>,
     last_progress_notify: Option<Instant>,
@@ -194,6 +196,10 @@ enum UiEvent {
     InstallFinished {
         instance_id: String,
         result: std::result::Result<InstalledVersion, TaskError>,
+    },
+    LoaderInstallFinished {
+        instance_id: String,
+        result: std::result::Result<InstalledLoader, TaskError>,
     },
     ContentSearchFinished {
         request_id: u64,
@@ -269,6 +275,7 @@ pub struct LauncherApp {
     curseforge_api_key_configured: bool,
     curseforge_api_key_session: Option<String>,
     instance_isolated: bool,
+    loader_kind: LoaderKind,
     selected_instance_id: Option<String>,
     running: HashMap<String, RunningView>,
     download: DownloadUi,
@@ -413,6 +420,7 @@ impl LauncherApp {
                 &settings.default_max_memory_mb.to_string(),
             ),
             jvm_args: text_input(window, cx, "附加 JVM 参数（可选）", ""),
+            loader_version: text_input(window, cx, "留空安装最新稳定版", ""),
             offline_name: text_input(window, cx, "3–16 位字母、数字或下划线", ""),
             ygg_server: text_input(window, cx, "https://example.com/api/yggdrasil", ""),
             ygg_username: text_input(window, cx, "邮箱或用户名", ""),
@@ -481,6 +489,7 @@ impl LauncherApp {
             curseforge_api_key_configured,
             curseforge_api_key_session: None,
             instance_isolated: true,
+            loader_kind: LoaderKind::Fabric,
             selected_instance_id,
             running: HashMap::new(),
             download: DownloadUi::default(),
@@ -556,6 +565,7 @@ impl LauncherApp {
                 self.download.paused = false;
                 self.download.cancelling = false;
                 self.download.control = None;
+                self.download.stage = None;
                 self.download.last_progress_notify = None;
                 match result {
                     Ok(installed) => {
@@ -570,6 +580,60 @@ impl LauncherApp {
                     }
                     Err(TaskError::Message(error)) => {
                         self.set_notice(NoticeKind::Error, format!("安装失败：{error}"))
+                    }
+                }
+            }
+            UiEvent::LoaderInstallFinished {
+                instance_id,
+                result,
+            } => {
+                self.download.active = false;
+                self.download.paused = false;
+                self.download.cancelling = false;
+                self.download.control = None;
+                self.download.stage = None;
+                self.download.last_progress_notify = None;
+                match result {
+                    Ok(installed) => {
+                        let label = installed.kind.label();
+                        let notice = format!(
+                            "{} {} 已安装，实例版本已切换为 {}",
+                            label, installed.loader_version, installed.version_id
+                        );
+                        let Some(record) = self
+                            .instances
+                            .instances
+                            .iter_mut()
+                            .find(|instance| instance.id == instance_id)
+                        else {
+                            self.set_notice(
+                                NoticeKind::Error,
+                                "加载器文件已安装，但找不到对应的实例记录",
+                            );
+                            cx.notify();
+                            return;
+                        };
+                        record.version_id = installed.version_id;
+                        record.minecraft_version = Some(installed.minecraft_version);
+                        record.loader = Some(label.to_owned());
+                        self.selected_instance_id = Some(instance_id);
+                        self.invalidate_content_search();
+                        if let Err(error) =
+                            save_instances(self.paths.instances_file(), &self.instances)
+                        {
+                            self.set_notice(
+                                NoticeKind::Error,
+                                format!("加载器已安装，但实例保存失败：{error}"),
+                            );
+                        } else {
+                            self.set_notice(NoticeKind::Success, notice);
+                        }
+                    }
+                    Err(TaskError::Cancelled) => {
+                        self.set_notice(NoticeKind::Info, "加载器安装已取消，原实例版本保持不变");
+                    }
+                    Err(TaskError::Message(error)) => {
+                        self.set_notice(NoticeKind::Error, format!("加载器安装失败：{error}"));
                     }
                 }
             }
@@ -634,6 +698,7 @@ impl LauncherApp {
                 self.download.paused = false;
                 self.download.cancelling = false;
                 self.download.control = None;
+                self.download.stage = None;
                 self.download.last_progress_notify = None;
                 if self.content_install_project.as_deref() == Some(project_id.as_str()) {
                     self.content_install_project = None;
@@ -874,6 +939,10 @@ impl LauncherApp {
                     delay_ms
                 ));
                 self.trim_recent_downloads();
+                true
+            }
+            DownloadEvent::Stage { label } => {
+                self.download.stage = Some(label);
                 true
             }
             DownloadEvent::Overall(progress) => {
@@ -1389,6 +1458,7 @@ impl LauncherApp {
             cancelling: false,
             control: Some(control.clone()),
             progress: DownloadProgress::default(),
+            stage: None,
             task_label: format!("{} {} · {}", source.label(), kind.label(), project_title),
             recent: Vec::new(),
             last_progress_notify: None,
@@ -1555,6 +1625,7 @@ impl LauncherApp {
             cancelling: false,
             control: Some(control.clone()),
             progress: DownloadProgress::default(),
+            stage: None,
             task_label: format!("Minecraft {}", record.version_id),
             recent: Vec::new(),
             last_progress_notify: None,
@@ -1589,6 +1660,133 @@ impl LauncherApp {
                 });
             forward.abort();
             let _ = tx.send(UiEvent::InstallFinished {
+                instance_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn install_loader(&mut self, cx: &mut Context<Self>) {
+        if self.download.active {
+            self.set_notice(
+                NoticeKind::Error,
+                "已有下载或安装任务正在进行，请先等待或取消",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(instance) = self
+            .selected_instance_id
+            .as_deref()
+            .and_then(|id| self.instances.get(id))
+            .cloned()
+        else {
+            self.set_notice(NoticeKind::Error, "请先选择要安装加载器的实例");
+            cx.notify();
+            return;
+        };
+        if self
+            .running
+            .get(&instance.id)
+            .is_some_and(|view| view.status == GameStatus::Running)
+        {
+            self.set_notice(
+                NoticeKind::Error,
+                "运行中的实例不能安装加载器，请先停止游戏",
+            );
+            cx.notify();
+            return;
+        }
+        let layout =
+            ContentLayout::isolated(instance.content_root.clone(), instance.game_dir.clone());
+        let Some(minecraft_version) = instance
+            .minecraft_version
+            .clone()
+            .or_else(|| resolve_instance_minecraft_version(&layout, &instance.version_id))
+        else {
+            self.set_notice(
+                NoticeKind::Error,
+                "无法确定该实例的 Minecraft 版本，请先修复原版版本元数据",
+            );
+            cx.notify();
+            return;
+        };
+
+        let kind = self.loader_kind;
+        let requested = input_value(&self.inputs.loader_version, cx);
+        let loader_version = (!requested.is_empty()).then_some(requested);
+        let java_path = instance
+            .java_path
+            .clone()
+            .or_else(|| self.settings.default_java_path.clone());
+        let control = DownloadControl::new();
+        self.download = DownloadUi {
+            active: true,
+            paused: false,
+            cancelling: false,
+            control: Some(control.clone()),
+            progress: DownloadProgress::default(),
+            stage: None,
+            task_label: format!("{}（Minecraft {}）", kind.label(), minecraft_version),
+            recent: Vec::new(),
+            last_progress_notify: None,
+        };
+        self.notice = None;
+
+        let services = self.services.clone();
+        let tx = self.event_tx.clone();
+        let cache_dir = self.paths.cache_dir().to_path_buf();
+        let instance_id = instance.id.clone();
+        self.runtime.spawn(async move {
+            let (download_tx, mut download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+            let forward_tx = tx.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = download_rx.recv().await {
+                    let _ = forward_tx.send(UiEvent::Download(event));
+                }
+            });
+            let result = async {
+                let base_installed = layout.version_json(&minecraft_version).is_file()
+                    && layout.client_jar(&minecraft_version).is_file();
+                if !base_installed {
+                    services
+                        .installer()
+                        .install_version(
+                            InstallRequest {
+                                version_id: minecraft_version.clone(),
+                                layout: layout.clone(),
+                                cache_dir: cache_dir.clone(),
+                                force_metadata_refresh: false,
+                            },
+                            control.clone(),
+                            Some(download_tx.clone()),
+                        )
+                        .await?;
+                }
+                services
+                    .loader()
+                    .install(
+                        LoaderInstallRequest {
+                            kind,
+                            minecraft_version,
+                            loader_version,
+                            layout,
+                            cache_dir,
+                            java_path,
+                        },
+                        control,
+                        Some(download_tx),
+                    )
+                    .await
+            }
+            .await
+            .map_err(|error| match error {
+                CoreError::Cancelled => TaskError::Cancelled,
+                other => TaskError::Message(other.to_string()),
+            });
+            forward.abort();
+            let _ = tx.send(UiEvent::LoaderInstallFinished {
                 instance_id,
                 result,
             });
@@ -2313,7 +2511,7 @@ impl LauncherApp {
     }
 
     fn toggle_download_pause(&mut self, cx: &mut Context<Self>) {
-        if self.download.cancelling {
+        if self.download.cancelling || self.download.stage.is_some() {
             return;
         }
         let Some(control) = &self.download.control else {
@@ -2339,7 +2537,14 @@ impl LauncherApp {
             control.cancel();
             self.download.cancelling = true;
             self.download.paused = false;
-            self.set_notice(NoticeKind::Info, "正在取消下载，已下载分片会保留以便续传…");
+            self.set_notice(
+                NoticeKind::Info,
+                if self.download.stage.is_some() {
+                    "正在取消加载器安装，将终止安装器进程…"
+                } else {
+                    "正在取消下载，已下载分片会保留以便续传…"
+                },
+            );
         }
         cx.notify();
     }
@@ -2656,8 +2861,14 @@ impl LauncherApp {
             })
             .unwrap_or_else(|| "尚未登录".into());
         let download_text = if self.download.active {
-            if self.download.paused {
+            if self.download.cancelling {
+                "正在取消任务".to_owned()
+            } else if self.download.paused {
                 "下载已暂停".to_owned()
+            } else if let Some(stage) = self.download.stage.as_deref() {
+                stage.to_owned()
+            } else if self.download.progress.total_files == 0 {
+                "准备下载任务".to_owned()
             } else {
                 format!(
                     "下载中 {}/{}",
@@ -2890,8 +3101,11 @@ impl LauncherApp {
         let percentage = fraction * 100.0;
         let has_progress = progress.total_files > 0;
         let task_label = self.download.task_label.as_str();
+        let stage = self.download.stage.as_deref();
         let title = if self.download.cancelling {
-            "正在取消下载任务…".to_owned()
+            "正在取消安装任务…".to_owned()
+        } else if let Some(stage) = stage {
+            stage.to_owned()
         } else if self.download.paused {
             "下载任务（已暂停）".to_owned()
         } else if !has_progress {
@@ -2907,7 +3121,11 @@ impl LauncherApp {
                 format!("正在下载 {task_label}")
             }
         };
-        let subtitle = if has_progress {
+        let subtitle = if self.download.cancelling {
+            "正在终止下载与安装进程…".into()
+        } else if stage.is_some() {
+            "安装器正在处理版本与依赖，取消会终止安装器进程。".into()
+        } else if has_progress {
             format!(
                 "{} / {} 个文件 · {} / {} · {:.1}% · {}",
                 progress.completed_files,
@@ -2917,8 +3135,6 @@ impl LauncherApp {
                 percentage,
                 format_speed(progress.speed_bps)
             )
-        } else if self.download.cancelling {
-            "正在终止元数据与准备工作…".into()
         } else if self.download.paused {
             "准备阶段已暂停，点击继续后恢复。".into()
         } else if !task_label.is_empty() {
@@ -2927,67 +3143,65 @@ impl LauncherApp {
             "正在解析版本、Java Runtime 与下载清单…".into()
         };
 
-        let mut card =
-            Self::card(cx)
+        let mut card = Self::card(cx).child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .flex_wrap()
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_4()
-                        .flex_wrap()
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .min_w_0()
-                                .flex_1()
-                                .child(div().font_bold().child(title))
-                                .child(div().text_sm().text_color(muted_fg).child(subtitle)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .child(
-                                    Button::new("download-toggle")
-                                        .toolbar_action()
-                                        .secondary()
-                                        .label(if self.download.paused {
-                                            "继续"
-                                        } else {
-                                            "暂停"
-                                        })
-                                        .disabled(self.download.cancelling)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_download_pause(cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("download-cancel")
-                                        .toolbar_action()
-                                        .danger()
-                                        .label("取消")
-                                        .disabled(self.download.cancelling)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.cancel_download(cx)),
-                                        ),
-                                ),
-                        ),
+                    v_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().font_bold().child(title))
+                        .child(div().text_sm().text_color(muted_fg).child(subtitle)),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(track)
-                        .overflow_hidden()
+                    h_flex()
+                        .gap_3()
+                        .items_center()
                         .child(
-                            div()
-                                .w(relative(visual_fraction))
-                                .h_full()
-                                .rounded_full()
-                                .bg(primary),
+                            Button::new("download-toggle")
+                                .toolbar_action()
+                                .secondary()
+                                .label(if self.download.paused {
+                                    "继续"
+                                } else {
+                                    "暂停"
+                                })
+                                .disabled(self.download.cancelling || self.download.stage.is_some())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_download_pause(cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("download-cancel")
+                                .toolbar_action()
+                                .danger()
+                                .label("取消")
+                                .disabled(self.download.cancelling)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_download(cx))),
                         ),
-                );
+                ),
+        );
+        if self.download.stage.is_none() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(track)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(relative(visual_fraction))
+                            .h_full()
+                            .rounded_full()
+                            .bg(primary),
+                    ),
+            );
+        }
         if !self.download.recent.is_empty() {
             card = card.child(
                 v_flex().gap_3().children(
@@ -3363,6 +3577,105 @@ impl LauncherApp {
                     ),
             );
 
+        let selected_loader_instance = self
+            .selected_instance_id
+            .as_deref()
+            .and_then(|id| self.instances.get(id))
+            .cloned();
+        let loader_running = selected_loader_instance.as_ref().is_some_and(|instance| {
+            self.running
+                .get(&instance.id)
+                .is_some_and(|view| view.status == GameStatus::Running)
+        });
+        let can_install_loader =
+            selected_loader_instance.is_some() && !self.download.active && !loader_running;
+        let loader_index = match self.loader_kind {
+            LoaderKind::Fabric => 0usize,
+            LoaderKind::Forge => 1usize,
+            LoaderKind::NeoForge => 2usize,
+        };
+        let loader_target = if let Some(instance) = &selected_loader_instance {
+            v_flex()
+                .gap_1()
+                .min_w(px(240.))
+                .child(div().text_xs().text_color(muted_fg).child("目标实例"))
+                .child(div().font_bold().child(instance.name.clone()))
+                .child(div().text_xs().text_color(muted_fg).child(format!(
+                    "Minecraft {} · 当前 {}",
+                    instance
+                        .minecraft_version
+                        .as_deref()
+                        .unwrap_or(&instance.version_id),
+                    instance.loader.as_deref().unwrap_or("原版")
+                )))
+                .into_any_element()
+        } else {
+            v_flex()
+                .gap_1()
+                .min_w(px(240.))
+                .child(div().text_xs().text_color(muted_fg).child("目标实例"))
+                .child(div().font_bold().child("请先选择实例"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("在下方列表选择一个实例"),
+                )
+                .into_any_element()
+        };
+        let loader_choices = RadioGroup::horizontal("loader-kind")
+            .gap_4()
+            .selected_index(Some(loader_index))
+            .disabled(self.download.active)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.loader_kind = match index {
+                    0 => LoaderKind::Fabric,
+                    1 => LoaderKind::Forge,
+                    _ => LoaderKind::NeoForge,
+                };
+                cx.notify();
+            }))
+            .children([
+                Radio::new("loader-kind-fabric").label("Fabric"),
+                Radio::new("loader-kind-forge").label("Forge"),
+                Radio::new("loader-kind-neoforge").label("NeoForge"),
+            ]);
+        let loader_card = Self::card(cx)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_bold().child("安装模组加载器"))
+                    .child(div().text_sm().text_color(muted_fg).child(
+                        "使用官方元数据安装 Fabric、Forge 或 NeoForge，并将当前选中实例切换到新加载器版本。",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .items_end()
+                    .child(loader_target)
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted_fg).child("加载器"))
+                            .child(loader_choices),
+                    )
+                    .child(labeled_input(
+                        "加载器版本（可选）",
+                        &self.inputs.loader_version,
+                        220.,
+                    ))
+                    .child(
+                        Button::new("loader-install")
+                            .form_action()
+                            .primary()
+                            .label("安装加载器")
+                            .disabled(!can_install_loader)
+                            .on_click(cx.listener(|this, _, _, cx| this.install_loader(cx))),
+                    ),
+            );
+
         let download_card = self.render_download_card(cx);
         let mut page = v_flex().w_full().gap_5();
         if let Some(download_card) = download_card {
@@ -3370,7 +3683,8 @@ impl LauncherApp {
         }
         page = page
             .child(reveal("instances-local-card", 40, local_card))
-            .child(reveal("instances-form-card", 70, form));
+            .child(reveal("instances-form-card", 70, form))
+            .child(reveal("instances-loader-card", 85, loader_card));
 
         if self.versions_loaded {
             let latest: Vec<VersionSummary> = self

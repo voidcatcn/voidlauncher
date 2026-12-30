@@ -269,6 +269,7 @@ pub enum DownloadCategory {
     Asset,
     Mod,
     Modpack,
+    Loader,
     AuthlibInjector,
     Other,
 }
@@ -281,6 +282,7 @@ impl DownloadCategory {
             Self::ClientJar | Self::Library | Self::Natives => 20,
             Self::RuntimeManifest => 25,
             Self::Runtime => 30,
+            Self::Loader => 32,
             Self::AuthlibInjector => 35,
             Self::Asset => 40,
             Self::Mod => 45,

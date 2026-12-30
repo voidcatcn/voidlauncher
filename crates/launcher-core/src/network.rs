@@ -29,6 +29,9 @@ pub struct Endpoints {
     pub minecraft_profile_url: String,
     pub modrinth_api_base: String,
     pub curseforge_api_base: String,
+    pub fabric_meta_base: String,
+    pub forge_maven_base: String,
+    pub neoforge_maven_base: String,
 }
 
 impl Default for Endpoints {
@@ -58,6 +61,9 @@ impl Default for Endpoints {
             minecraft_profile_url: "https://api.minecraftservices.com/minecraft/profile".into(),
             modrinth_api_base: "https://api.modrinth.com".into(),
             curseforge_api_base: "https://api.curseforge.com".into(),
+            fabric_meta_base: "https://meta.fabricmc.net".into(),
+            forge_maven_base: "https://maven.minecraftforge.net".into(),
+            neoforge_maven_base: "https://maven.neoforged.net/releases".into(),
         }
     }
 }

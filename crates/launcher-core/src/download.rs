@@ -102,6 +102,11 @@ pub enum DownloadEvent {
         message: String,
         delay_ms: u64,
     },
+    /// A non-download installation stage, such as running an official Forge
+    /// or NeoForge installer after its verified archive has been downloaded.
+    Stage {
+        label: String,
+    },
     /// The primary mirror attempt failed and the next attempt uses the
     /// official fallback URL. Consumers must surface this visibly.
     OfficialFallback {

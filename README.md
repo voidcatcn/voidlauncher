@@ -7,6 +7,7 @@
 ## 当前能力
 
 - 原版正式版与快照版：解析 Mojang `version_manifest_v2.json` 与版本 JSON。
+- 加载器安装：支持 Fabric、Forge 与 NeoForge 本体安装；Fabric 使用官方 Meta API，Forge / NeoForge 使用官方 Maven 安装器并在隔离临时目录运行，校验安装器与依赖并保留父原版继承元数据。
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
 - 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验（CurseForge 旧文件缺少 SHA-1 时使用官方 MD5）、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
@@ -65,6 +66,12 @@ CurseForge 联网搜索冒烟（先设置环境变量 `CURSEFORGE_API_KEY`）：
 cargo test -p launcher-core --test live_curseforge -- --ignored
 ```
 
+Forge / NeoForge 官方安装器联网冒烟（需本机 Java）：
+
+```powershell
+cargo test -p launcher-core --test live_loader -- --ignored
+```
+
 ## CurseForge 前置条件
 
 CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios API Key，启动器不会内置共享密钥。请在设置页“CurseForge 内容源”中填写并保存；密钥优先写入系统凭据库，系统凭据库不可用时只保留本次会话。也可使用环境变量 `CURSEFORGE_API_KEY`。
@@ -77,7 +84,7 @@ CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios
 
 ## 首版边界
 
-- 暂不实现 Forge / NeoForge / Fabric / Quilt 加载器本体的下载安装；会识别并按现有元数据启动本机已有实例，并向其中安装兼容的 Modrinth 或 CurseForge 模组与整合包。
+- 暂不实现 Quilt 加载器本体的下载安装；仍会识别并按现有元数据启动本机已有 Quilt 实例，并向其中安装兼容的 Modrinth 或 CurseForge 模组与整合包。
 - 暂不实现 `old_beta` / `old_alpha` 旧版本解析。
 - 暂不实现启动器自更新、新闻流、遥测、CurseForge 以外的其他第三方内容源，也不在内容源之间静默回退。
 - 移除实例记录不会删除游戏目录；共享缓存按保守策略保留。

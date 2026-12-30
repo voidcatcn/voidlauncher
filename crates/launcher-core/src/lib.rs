@@ -8,6 +8,7 @@ pub mod extensions;
 pub mod install;
 pub mod java_runtime;
 pub mod launch;
+pub mod loader;
 pub mod model;
 pub mod modrinth;
 pub mod network;
@@ -38,6 +39,9 @@ pub use java_runtime::{DownloadedJava, JavaDownloadEvent, JavaDownloadSource, Ja
 pub use launch::{
     GameStatus, LaunchOptions, LaunchPlan, LaunchService, RunningGame, read_log_tail,
     split_arguments,
+};
+pub use loader::{
+    InstalledLoader, LoaderInstallRequest, LoaderInstaller, LoaderKind, LoaderVersion,
 };
 pub use model::*;
 pub use modrinth::{

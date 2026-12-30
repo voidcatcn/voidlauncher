@@ -524,13 +524,13 @@ impl InstallRequest {
 }
 
 #[derive(Debug, Default)]
-struct DownloadPlan {
-    requests: Vec<DownloadRequest>,
+pub(crate) struct DownloadPlan {
+    pub(crate) requests: Vec<DownloadRequest>,
     seen: HashMap<PathBuf, Checksum>,
 }
 
 impl DownloadPlan {
-    fn push_artifact(
+    pub(crate) fn push_artifact(
         &mut self,
         network: &NetworkService,
         id: String,
@@ -901,30 +901,30 @@ fn symlink_target_is_safe(relative: &Path, target: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedLibrary {
-    name: String,
-    artifact: Option<ResolvedArtifact>,
-    native_jar: Option<ResolvedNative>,
+pub(crate) struct ResolvedLibrary {
+    pub(crate) name: String,
+    pub(crate) artifact: Option<ResolvedArtifact>,
+    pub(crate) native_jar: Option<ResolvedNative>,
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedArtifact {
-    path: PathBuf,
-    url: String,
-    sha1: Option<String>,
-    size: Option<u64>,
+pub(crate) struct ResolvedArtifact {
+    pub(crate) path: PathBuf,
+    pub(crate) url: String,
+    pub(crate) sha1: Option<String>,
+    pub(crate) size: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedNative {
-    path: PathBuf,
-    url: String,
-    sha1: Option<String>,
-    size: Option<u64>,
-    exclude: Vec<String>,
+pub(crate) struct ResolvedNative {
+    pub(crate) path: PathBuf,
+    pub(crate) url: String,
+    pub(crate) sha1: Option<String>,
+    pub(crate) size: Option<u64>,
+    pub(crate) exclude: Vec<String>,
 }
 
-fn resolve_libraries(
+pub(crate) fn resolve_libraries(
     metadata: &VersionMetadata,
     platform: &PlatformInfo,
     features: &HashMap<String, bool>,
