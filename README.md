@@ -7,7 +7,7 @@
 ## 当前能力
 
 - 原版正式版与快照版：解析 Mojang `version_manifest_v2.json` 与版本 JSON。
-- 加载器安装：支持 Fabric、Forge 与 NeoForge 本体安装；Fabric 使用官方 Meta API，Forge / NeoForge 使用官方 Maven 安装器并在隔离临时目录运行，校验安装器与依赖并保留父原版继承元数据。
+- 加载器安装：支持 Fabric、Forge 与 NeoForge 本体安装，可在创建实例时同时选择并安装；Fabric 使用官方 Meta API，Forge / NeoForge 使用官方 Maven 安装器并在隔离临时目录运行，校验安装器与依赖并保留父原版继承元数据。
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
 - 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验（CurseForge 旧文件缺少 SHA-1 时使用官方 MD5）、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。

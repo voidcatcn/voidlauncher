@@ -28,7 +28,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 目录：用户可选择“实例隔离 + 全局缓存”或共享 `.minecraft`；切换目录或手动重扫时读取 `versions/<版本>/<版本>.json`，导入本机已有实例并保留用户修改的内存、Java 与 JVM 参数。
 - 下载：文件级并行；文件 `>= 16 MiB` 时尝试 `8 MiB` 分片，单文件最多 `4` 并发，全局默认 `8` 连接；服务端不支持 Range 时降级单流。
 - 下载源：元数据只信官方；镜像只重写具有可信哈希的文件；回退官方源必须显式告警，禁止静默切换。
-- 加载器：Fabric 通过官方 Meta API 获取 profile、依赖和 sidecar 校验值；Forge / NeoForge 通过官方 Maven 元数据下载并校验 installer JAR，再在临时 stage 目录运行 `--installClient` 安装器。安装前持有实例游戏目录独占锁；只导入加载器版本 JSON 与 `libraries`，继承父原版的下载、日志、运行时与 Java 版本信息；取消会终止安装器进程树。
+- 加载器：Fabric 通过官方 Meta API 获取 profile、依赖和 sidecar 校验值；Forge / NeoForge 通过官方 Maven 元数据下载并校验 installer JAR，再在临时 stage 目录运行 `--installClient` 安装器。创建实例时可在同一任务中顺序安装原版与所选加载器，已有实例也可在实例页单独安装或切换。安装前持有实例游戏目录独占锁；只导入加载器版本 JSON 与 `libraries`，继承父原版的下载、日志、运行时与 Java 版本信息；取消会终止安装器进程树。
 - 内容：接 Modrinth 与 CurseForge 官方 API，支持模组、`.mrpack` 与 CurseForge 整合包；默认自动合并两个来源，项目名与作者严格匹配且 GitHub / Discord 链接明确匹配时去重，优先保留 Modrinth 下载项。按当前实例的 Minecraft 版本与加载器筛选，复用统一下载队列与校验，写入前获取实例游戏目录独占锁。CurseForge API Key 由用户配置并写入系统凭据库，缺失或无效时明确报错。
 - 续传：`.part` + sidecar，可跨重启续传，支持暂停、继续、取消与重试。
 - Java：优先 Mojang 托管 Runtime，同时发现系统 Java；需要 Java 17 的版本在缺少 Java 17 时回退 Java 21；设置页允许用户选择或输入 Java 可执行文件/主目录、全盘扫描本地固定磁盘，并可按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载 JDK，回退必须显式告警。

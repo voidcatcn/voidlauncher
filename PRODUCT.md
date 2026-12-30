@@ -38,14 +38,14 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 内容源只信任 Modrinth 与 CurseForge 官方 API；源选择、CurseForge API Key 缺失、权限不足和作者禁止分发都必须显式呈现，不静默切换来源。
 - 镜像下载失败后切换 Mojang 官方源时，界面必须明确提示并记录在任务信息中，禁止静默回退。
 - 实例可由用户手动安装、修复和启动；不同游戏目录可并行运行，同一共享目录同一时间只允许一个运行进程。
-- 实例页提供模组加载器安装卡片：用户选择当前实例与 Fabric / Forge / NeoForge，可填写指定版本或留空选择最新稳定版；原版缺失时先安装对应 Minecraft 版本，安装完成后才切换实例版本绑定。Forge 与 NeoForge 的官方安装器只在临时 stage 目录运行，不写用户真实 `launcher_profiles.json`，取消会终止安装器进程树并保持原实例绑定不变。
+- 实例页提供模组加载器安装卡片：用户选择当前实例与 Fabric / Forge / NeoForge，可填写指定版本或留空选择最新稳定版；原版缺失时先安装对应 Minecraft 版本，安装完成后才切换实例版本绑定。创建并安装实例时也可直接选择原版 / Fabric / Forge / NeoForge 与可选加载器版本，在同一任务中顺序完成原版与加载器安装。Forge 与 NeoForge 的官方安装器只在临时 stage 目录运行，不写用户真实 `launcher_profiles.json`，取消会终止安装器进程树并保持原实例绑定不变。
 
 ## Capabilities and Constraints
 
 已确认能力：
 
 - 支持正式版与快照版的原版安装与启动。
-- 支持 Fabric、Forge 与 NeoForge 加载器本体安装：Fabric 从官方 Meta API 获取 profile 与依赖并强制校验 SHA-1；Forge / NeoForge 从官方 Maven 元数据选择兼容版本，下载并校验安装器 JAR，在隔离临时目录运行官方 `--installClient` 安装流程，仅导入加载器版本目录与 `libraries`，再合并父原版元数据用于启动。Java 安装器优先使用实例或全局 Java 设置，未指定时按原版要求自动发现，Java 17 缺失时回退 Java 21。
+- 支持 Fabric、Forge 与 NeoForge 加载器本体安装，并支持在创建实例时同时安装：Fabric 从官方 Meta API 获取 profile 与依赖并强制校验 SHA-1；Forge / NeoForge 从官方 Maven 元数据选择兼容版本，下载并校验安装器 JAR，在隔离临时目录运行官方 `--installClient` 安装流程，仅导入加载器版本目录与 `libraries`，再合并父原版元数据用于启动。Java 安装器优先使用实例或全局 Java 设置，未指定时按原版要求自动发现，Java 17 缺失时回退 Java 21。
 - 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
 - 支持 SHA-1 / SHA-256 / SHA-512 强制校验；CurseForge 旧文件仅在未提供 SHA-1 时使用官方返回的 MD5 回退校验，`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退保持统一。
 - 支持 Modrinth 模组与整合包搜索、兼容版本筛选和安装：模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，复用统一多线程下载队列、哈希校验、暂停、继续与取消。

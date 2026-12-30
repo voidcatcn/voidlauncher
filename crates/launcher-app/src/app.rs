@@ -97,6 +97,7 @@ struct FormInputs {
     java_path: Entity<InputState>,
     memory: Entity<InputState>,
     jvm_args: Entity<InputState>,
+    instance_loader_version: Entity<InputState>,
     loader_version: Entity<InputState>,
     offline_name: Entity<InputState>,
     ygg_server: Entity<InputState>,
@@ -189,13 +190,23 @@ struct RunningView {
     status: GameStatus,
 }
 
+struct LoaderInstallSelection {
+    kind: LoaderKind,
+    version: Option<String>,
+}
+
+struct InstanceInstallOutcome {
+    installed: InstalledVersion,
+    loader: Option<InstalledLoader>,
+}
+
 enum UiEvent {
     VersionsLoaded(std::result::Result<VersionManifest, String>),
     VersionsWarmed(VersionManifest),
     Download(DownloadEvent),
     InstallFinished {
         instance_id: String,
-        result: std::result::Result<InstalledVersion, TaskError>,
+        result: std::result::Result<InstanceInstallOutcome, TaskError>,
     },
     LoaderInstallFinished {
         instance_id: String,
@@ -275,6 +286,7 @@ pub struct LauncherApp {
     curseforge_api_key_configured: bool,
     curseforge_api_key_session: Option<String>,
     instance_isolated: bool,
+    instance_loader_kind: Option<LoaderKind>,
     loader_kind: LoaderKind,
     selected_instance_id: Option<String>,
     running: HashMap<String, RunningView>,
@@ -420,6 +432,7 @@ impl LauncherApp {
                 &settings.default_max_memory_mb.to_string(),
             ),
             jvm_args: text_input(window, cx, "附加 JVM 参数（可选）", ""),
+            instance_loader_version: text_input(window, cx, "留空使用最新稳定版", ""),
             loader_version: text_input(window, cx, "留空安装最新稳定版", ""),
             offline_name: text_input(window, cx, "3–16 位字母、数字或下划线", ""),
             ygg_server: text_input(window, cx, "https://example.com/api/yggdrasil", ""),
@@ -489,6 +502,7 @@ impl LauncherApp {
             curseforge_api_key_configured,
             curseforge_api_key_session: None,
             instance_isolated: true,
+            instance_loader_kind: None,
             loader_kind: LoaderKind::Fabric,
             selected_instance_id,
             running: HashMap::new(),
@@ -568,12 +582,19 @@ impl LauncherApp {
                 self.download.stage = None;
                 self.download.last_progress_notify = None;
                 match result {
-                    Ok(installed) => {
-                        self.selected_instance_id = Some(instance_id);
-                        self.set_notice(
-                            NoticeKind::Success,
-                            format!("{} 安装完成，可以启动", installed.version_id),
-                        );
+                    Ok(InstanceInstallOutcome { installed, loader }) => {
+                        if let Some(loader) = loader {
+                            match self.apply_installed_loader(&instance_id, loader) {
+                                Ok(notice) => self.set_notice(NoticeKind::Success, notice),
+                                Err(error) => self.set_notice(NoticeKind::Error, error),
+                            }
+                        } else {
+                            self.selected_instance_id = Some(instance_id);
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!("{} 安装完成，可以启动", installed.version_id),
+                            );
+                        }
                     }
                     Err(TaskError::Cancelled) => {
                         self.set_notice(NoticeKind::Info, "下载已取消，已保留临时分片以便下次续传")
@@ -594,41 +615,10 @@ impl LauncherApp {
                 self.download.stage = None;
                 self.download.last_progress_notify = None;
                 match result {
-                    Ok(installed) => {
-                        let label = installed.kind.label();
-                        let notice = format!(
-                            "{} {} 已安装，实例版本已切换为 {}",
-                            label, installed.loader_version, installed.version_id
-                        );
-                        let Some(record) = self
-                            .instances
-                            .instances
-                            .iter_mut()
-                            .find(|instance| instance.id == instance_id)
-                        else {
-                            self.set_notice(
-                                NoticeKind::Error,
-                                "加载器文件已安装，但找不到对应的实例记录",
-                            );
-                            cx.notify();
-                            return;
-                        };
-                        record.version_id = installed.version_id;
-                        record.minecraft_version = Some(installed.minecraft_version);
-                        record.loader = Some(label.to_owned());
-                        self.selected_instance_id = Some(instance_id);
-                        self.invalidate_content_search();
-                        if let Err(error) =
-                            save_instances(self.paths.instances_file(), &self.instances)
-                        {
-                            self.set_notice(
-                                NoticeKind::Error,
-                                format!("加载器已安装，但实例保存失败：{error}"),
-                            );
-                        } else {
-                            self.set_notice(NoticeKind::Success, notice);
-                        }
-                    }
+                    Ok(installed) => match self.apply_installed_loader(&instance_id, installed) {
+                        Ok(notice) => self.set_notice(NoticeKind::Success, notice),
+                        Err(error) => self.set_notice(NoticeKind::Error, error),
+                    },
                     Err(TaskError::Cancelled) => {
                         self.set_notice(NoticeKind::Info, "加载器安装已取消，原实例版本保持不变");
                     }
@@ -1583,7 +1573,14 @@ impl LauncherApp {
             loader: None,
             favorite: false,
         };
-        self.start_install(record, cx);
+        let loader = self.instance_loader_kind.map(|kind| {
+            let version = input_value(&self.inputs.instance_loader_version, cx);
+            LoaderInstallSelection {
+                kind,
+                version: (!version.is_empty()).then_some(version),
+            }
+        });
+        self.start_install(record, loader, cx);
     }
 
     fn install_existing(&mut self, instance_id: &str, cx: &mut Context<Self>) {
@@ -1592,10 +1589,15 @@ impl LauncherApp {
             cx.notify();
             return;
         };
-        self.start_install(record, cx);
+        self.start_install(record, None, cx);
     }
 
-    fn start_install(&mut self, mut record: InstanceRecord, cx: &mut Context<Self>) {
+    fn start_install(
+        &mut self,
+        mut record: InstanceRecord,
+        loader: Option<LoaderInstallSelection>,
+        cx: &mut Context<Self>,
+    ) {
         if self.download.active {
             self.set_notice(
                 NoticeKind::Error,
@@ -1619,6 +1621,10 @@ impl LauncherApp {
         self.selected_instance_id = Some(record.id.clone());
         self.invalidate_content_search();
         let control = DownloadControl::new();
+        let task_label = match loader.as_ref().map(|selection| selection.kind) {
+            Some(kind) => format!("Minecraft {} · {}", record.version_id, kind.label()),
+            None => format!("Minecraft {}", record.version_id),
+        };
         self.download = DownloadUi {
             active: true,
             paused: false,
@@ -1626,7 +1632,7 @@ impl LauncherApp {
             control: Some(control.clone()),
             progress: DownloadProgress::default(),
             stage: None,
-            task_label: format!("Minecraft {}", record.version_id),
+            task_label,
             recent: Vec::new(),
             last_progress_notify: None,
         };
@@ -1636,10 +1642,16 @@ impl LauncherApp {
         let tx = self.event_tx.clone();
         let cache_dir = self.paths.cache_dir().to_path_buf();
         let instance_id = record.id.clone();
+        let java_path = record
+            .java_path
+            .clone()
+            .or_else(|| self.settings.default_java_path.clone());
+        let minecraft_version = record.version_id.clone();
+        let layout = ContentLayout::isolated(record.content_root, record.game_dir);
         let request = InstallRequest {
-            version_id: record.version_id.clone(),
-            layout: ContentLayout::isolated(record.content_root, record.game_dir),
-            cache_dir,
+            version_id: minecraft_version.clone(),
+            layout: layout.clone(),
+            cache_dir: cache_dir.clone(),
             force_metadata_refresh: true,
         };
         self.runtime.spawn(async move {
@@ -1650,14 +1662,46 @@ impl LauncherApp {
                     let _ = forward_tx.send(UiEvent::Download(event));
                 }
             });
-            let result = services
-                .installer()
-                .install_version(request, control, Some(download_tx))
-                .await
-                .map_err(|error| match error {
-                    launcher_core::CoreError::Cancelled => TaskError::Cancelled,
-                    other => TaskError::Message(other.to_string()),
-                });
+            let result = async {
+                let installed = services
+                    .installer()
+                    .install_version(request, control.clone(), Some(download_tx.clone()))
+                    .await?;
+                let loader = if let Some(selection) = loader {
+                    match services
+                        .loader()
+                        .install(
+                            LoaderInstallRequest {
+                                kind: selection.kind,
+                                minecraft_version,
+                                loader_version: selection.version,
+                                layout,
+                                cache_dir,
+                                java_path,
+                            },
+                            control,
+                            Some(download_tx),
+                        )
+                        .await
+                    {
+                        Ok(loader) => Some(loader),
+                        Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                        Err(error) => {
+                            return Err(CoreError::Other(format!(
+                                "Minecraft 已安装，但加载器安装失败：{error}"
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok::<_, CoreError>(InstanceInstallOutcome { installed, loader })
+            }
+            .await
+            .map_err(|error| match error {
+                CoreError::Cancelled => TaskError::Cancelled,
+                other => TaskError::Message(other.to_string()),
+            });
             forward.abort();
             let _ = tx.send(UiEvent::InstallFinished {
                 instance_id,
@@ -1665,6 +1709,36 @@ impl LauncherApp {
             });
         });
         cx.notify();
+    }
+
+    fn apply_installed_loader(
+        &mut self,
+        instance_id: &str,
+        installed: InstalledLoader,
+    ) -> std::result::Result<String, String> {
+        let label = installed.kind.label();
+        let notice = format!(
+            "{} {} 已安装，实例版本已切换为 {}",
+            label, installed.loader_version, installed.version_id
+        );
+        {
+            let Some(record) = self
+                .instances
+                .instances
+                .iter_mut()
+                .find(|instance| instance.id == instance_id)
+            else {
+                return Err("加载器文件已安装，但找不到对应的实例记录".into());
+            };
+            record.version_id = installed.version_id;
+            record.minecraft_version = Some(installed.minecraft_version);
+            record.loader = Some(label.to_owned());
+        }
+        self.selected_instance_id = Some(instance_id.to_owned());
+        self.invalidate_content_search();
+        save_instances(self.paths.instances_file(), &self.instances)
+            .map_err(|error| format!("加载器已安装，但实例保存失败：{error}"))?;
+        Ok(notice)
     }
 
     fn install_loader(&mut self, cx: &mut Context<Self>) {
@@ -3530,13 +3604,70 @@ impl LauncherApp {
                 ),
         );
 
+        let instance_loader_index = match self.instance_loader_kind {
+            None => 0usize,
+            Some(LoaderKind::Fabric) => 1usize,
+            Some(LoaderKind::Forge) => 2usize,
+            Some(LoaderKind::NeoForge) => 3usize,
+        };
+        let instance_loader_choices = RadioGroup::horizontal("instance-loader-kind")
+            .gap_4()
+            .selected_index(Some(instance_loader_index))
+            .disabled(self.download.active)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.instance_loader_kind = match index {
+                    0 => None,
+                    1 => Some(LoaderKind::Fabric),
+                    2 => Some(LoaderKind::Forge),
+                    _ => Some(LoaderKind::NeoForge),
+                };
+                cx.notify();
+            }))
+            .children([
+                Radio::new("instance-loader-vanilla").label("原版"),
+                Radio::new("instance-loader-fabric").label("Fabric"),
+                Radio::new("instance-loader-forge").label("Forge"),
+                Radio::new("instance-loader-neoforge").label("NeoForge"),
+            ]);
+        let mut instance_loader_row = h_flex().gap_4().flex_wrap().items_end().child(
+            v_flex()
+                .gap_2()
+                .child(div().text_xs().text_color(muted_fg).child("加载器"))
+                .child(instance_loader_choices),
+        );
+        if self.instance_loader_kind.is_some() {
+            instance_loader_row = instance_loader_row.child(labeled_input(
+                "加载器版本（可选）",
+                &self.inputs.instance_loader_version,
+                220.,
+            ));
+        }
+        instance_loader_row = instance_loader_row
+            .child(
+                Checkbox::new("instance-isolated")
+                    .label("实例隔离（推荐）")
+                    .checked(self.instance_isolated)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.instance_isolated = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("instance-create-install")
+                    .form_action()
+                    .primary()
+                    .label("创建并安装")
+                    .disabled(self.download.active)
+                    .on_click(cx.listener(|this, _, _, cx| this.create_and_install(cx))),
+            );
+
         let form = Self::card(cx)
             .child(
                 v_flex()
                     .gap_1()
                     .child(div().text_lg().font_bold().child("创建并安装实例"))
                     .child(div().text_sm().text_color(muted_fg).child(
-                        "版本元数据只从 Mojang 官方读取；可选 BMCLAPI 仅重写带可信校验和的下载文件。",
+                        "可在创建时一并安装 Fabric / Forge / NeoForge；版本与加载器元数据只从各自官方来源读取。",
                     )),
             )
             .child(
@@ -3551,31 +3682,9 @@ impl LauncherApp {
                         190.,
                     ))
                     .child(labeled_input("最大内存 (MiB)", &self.inputs.memory, 150.))
-                    .child(labeled_input("附加 JVM 参数", &self.inputs.jvm_args, 280.))
-                    .child(
-                        v_flex()
-                            .gap_4()
-                            .child(
-                                Checkbox::new("instance-isolated")
-                                    .label("实例隔离（推荐）")
-                                    .checked(self.instance_isolated)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.instance_isolated = *checked;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("instance-create-install")
-                                    .form_action()
-                                    .primary()
-                                    .label("创建并安装")
-                                    .disabled(self.download.active)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.create_and_install(cx)),
-                                    ),
-                            ),
-                    ),
-            );
+                    .child(labeled_input("附加 JVM 参数", &self.inputs.jvm_args, 280.)),
+            )
+            .child(instance_loader_row);
 
         let selected_loader_instance = self
             .selected_instance_id
