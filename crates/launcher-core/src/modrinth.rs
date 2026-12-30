@@ -1,16 +1,21 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use launcher_platform::{InstanceLock, write_atomic};
-use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
+use serde::Deserialize;
 use tokio::sync::mpsc;
 use url::Url;
 use zip::ZipArchive;
 
+use crate::content::{
+    ContentInstallOutcome, ContentInstallRequest, ContentKind, ContentProject, ContentSearchResult,
+    ContentSource, InstalledModRecord, InstalledModpackRecord, extract_archive_overrides,
+    fallback_title, is_protected_content_path, lock_game_directory, replace_mod_record,
+    safe_cache_segment, safe_filename, safe_relative_path, validated_checksum,
+    write_modpack_record,
+};
 use crate::discovery::resolve_minecraft_version;
 use crate::download::{
     DownloadControl, DownloadEvent, DownloadManager, DownloadOptions, DownloadRequest,
@@ -20,114 +25,8 @@ use crate::install::ContentLayout;
 use crate::model::{Checksum, DownloadCategory};
 use crate::network::NetworkService;
 
-const MODS_MARKER: &str = ".void-mods.json";
-const MODPACK_MARKER: &str = ".void-modpack.json";
 const MODRINTH_INDEX: &str = "modrinth.index.json";
 const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContentKind {
-    Mod,
-    Modpack,
-}
-
-impl ContentKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mod => "mod",
-            Self::Modpack => "modpack",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Mod => "模组",
-            Self::Modpack => "整合包",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ModrinthProject {
-    pub id: String,
-    pub title: String,
-    pub description: String,
-    pub author: String,
-    pub categories: Vec<String>,
-    pub versions: Vec<String>,
-    pub downloads: u64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ModrinthSearchResult {
-    pub hits: Vec<ModrinthProject>,
-    pub total_hits: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct ContentInstallRequest {
-    pub project_id: String,
-    pub project_title: String,
-    pub layout: ContentLayout,
-    pub minecraft_version: String,
-    pub loader: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ContentInstallOutcome {
-    pub project_id: String,
-    pub project_title: String,
-    pub version_id: String,
-    pub version_name: String,
-    pub downloaded_files: usize,
-    pub extracted_overrides: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstalledModRecord {
-    pub project_id: String,
-    pub project_title: String,
-    pub version_id: String,
-    pub version_name: String,
-    pub version_number: String,
-    pub filename: String,
-    pub minecraft_version: String,
-    pub loader: String,
-    pub installed_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstalledModpackRecord {
-    pub project_id: String,
-    pub project_title: String,
-    pub version_id: String,
-    pub version_name: String,
-    pub version_number: String,
-    pub pack_name: String,
-    pub minecraft_version: String,
-    pub loader: String,
-    pub files: Vec<String>,
-    pub installed_at: String,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ModsManifest {
-    #[serde(default = "manifest_schema_version")]
-    schema_version: u32,
-    #[serde(default)]
-    mods: Vec<InstalledModRecord>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ModpackManifest {
-    schema_version: u32,
-    #[serde(flatten)]
-    pack: InstalledModpackRecord,
-}
-
-fn manifest_schema_version() -> u32 {
-    1
-}
 
 pub fn normalize_modrinth_loader(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -144,26 +43,6 @@ pub fn resolve_instance_minecraft_version(
     version_id: &str,
 ) -> Option<String> {
     resolve_minecraft_version(&layout.versions_dir(), version_id)
-}
-
-fn lock_game_directory(layout: &ContentLayout) -> Result<InstanceLock> {
-    fs::create_dir_all(layout.game_dir())?;
-    let lock_path = layout.game_dir().join(".void-launcher.lock");
-    InstanceLock::try_acquire(&lock_path).map_err(|error| match error {
-        launcher_platform::InstanceLockError::AlreadyLocked { .. } => {
-            CoreError::GameDirectoryLocked(layout.game_dir().to_path_buf())
-        }
-        launcher_platform::InstanceLockError::Io { source, .. } => CoreError::Io(source),
-    })
-}
-
-fn fallback_title(title: &str, fallback: &str) -> String {
-    let title = title.trim();
-    if title.is_empty() {
-        fallback.to_owned()
-    } else {
-        title.to_owned()
-    }
 }
 
 fn select_compatible_version<'a>(
@@ -234,32 +113,13 @@ fn api_file_request(
 }
 
 fn checksum_from_hashes(hashes: &HashMap<String, String>) -> Result<Checksum> {
-    for (key, constructor) in [
-        (
-            "sha512",
-            (|value| Checksum::Sha512(value)) as fn(String) -> Checksum,
-        ),
-        (
-            "sha1",
-            (|value| Checksum::Sha1(value)) as fn(String) -> Checksum,
-        ),
-        (
-            "sha256",
-            (|value| Checksum::Sha256(value)) as fn(String) -> Checksum,
-        ),
-    ] {
+    for (key, algorithm) in [("sha512", "sha512"), ("sha1", "sha1"), ("sha256", "sha256")] {
         if let Some(value) = hashes
             .get(key)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
         {
-            let checksum = constructor(value.to_owned());
-            if value.len() != checksum.hex_length() {
-                return Err(CoreError::UnsupportedMetadata(format!(
-                    "Modrinth 文件 {key} 校验值长度错误"
-                )));
-            }
-            return Ok(checksum);
+            return validated_checksum(algorithm, value);
         }
     }
     Err(CoreError::UnsupportedMetadata(
@@ -325,189 +185,6 @@ fn validate_pack_dependencies(
     Ok(())
 }
 
-fn safe_relative_path(value: &str) -> Result<PathBuf> {
-    if value.trim().is_empty() || value.contains('\0') {
-        return Err(CoreError::UnsafeArchiveEntry(value.to_owned()));
-    }
-    let normalized = value.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.starts_with("//") {
-        return Err(CoreError::UnsafeArchiveEntry(value.to_owned()));
-    }
-    let path = Path::new(&normalized);
-    if path.is_absolute() {
-        return Err(CoreError::UnsafeArchiveEntry(value.to_owned()));
-    }
-    let mut output = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => {
-                let part = part.to_string_lossy();
-                if !safe_segment(&part) {
-                    return Err(CoreError::UnsafeArchiveEntry(value.to_owned()));
-                }
-                output.push(part.as_ref());
-            }
-            _ => return Err(CoreError::UnsafeArchiveEntry(value.to_owned())),
-        }
-    }
-    if output.as_os_str().is_empty() {
-        return Err(CoreError::UnsafeArchiveEntry(value.to_owned()));
-    }
-    Ok(output)
-}
-
-fn safe_segment(value: &str) -> bool {
-    if value.is_empty() || value == "." || value == ".." {
-        return false;
-    }
-    if value
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/'))
-    {
-        return false;
-    }
-    let trimmed = value.trim_end_matches([' ', '.']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let base = trimmed
-        .split('.')
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_uppercase();
-    !matches!(
-        base.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn safe_filename(value: &str) -> Result<String> {
-    let value = value.trim();
-    if value.is_empty() || value == "." || value == ".." || !safe_segment(value) {
-        return Err(CoreError::UnsafeArchiveEntry(value.to_owned()));
-    }
-    Ok(value.to_owned())
-}
-
-fn safe_cache_segment(value: &str) -> String {
-    let mut output = String::with_capacity(value.len().min(64));
-    for ch in value.chars().take(64) {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-            output.push(ch);
-        } else {
-            output.push('_');
-        }
-    }
-    if output.is_empty() {
-        "item".into()
-    } else {
-        output
-    }
-}
-
-fn is_protected_content_path(path: &Path) -> bool {
-    path == Path::new(MODS_MARKER)
-        || path == Path::new(MODPACK_MARKER)
-        || path == Path::new(".void-launcher.lock")
-}
-
-fn extract_overrides(
-    archive_path: &Path,
-    game_dir: &Path,
-    control: &DownloadControl,
-) -> Result<usize> {
-    let file = fs::File::open(archive_path)?;
-    let mut archive = ZipArchive::new(file).map_err(|error| {
-        CoreError::UnsupportedMetadata(format!("无法读取整合包覆盖文件：{error}"))
-    })?;
-    let mut extracted = 0usize;
-    for prefix in ["overrides/", "client-overrides/"] {
-        for index in 0..archive.len() {
-            if control.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            let mut entry = archive.by_index(index).map_err(|error| {
-                CoreError::UnsupportedMetadata(format!("无法读取整合包条目：{error}"))
-            })?;
-            if entry.is_dir() {
-                continue;
-            }
-            let name = entry.name().replace('\\', "/");
-            let Some(relative_name) = name.strip_prefix(prefix) else {
-                continue;
-            };
-            if entry.unix_mode().is_some_and(is_symlink_mode) {
-                return Err(CoreError::UnsafeArchiveEntry(entry.name().to_owned()));
-            }
-            let relative = safe_relative_path(relative_name)?;
-            if is_protected_content_path(&relative) {
-                return Err(CoreError::UnsafeArchiveEntry(entry.name().to_owned()));
-            }
-            let destination = game_dir.join(&relative);
-            write_archive_entry(&destination, &mut entry)?;
-            extracted += 1;
-        }
-    }
-    Ok(extracted)
-}
-
-fn is_symlink_mode(mode: u32) -> bool {
-    mode & 0o170000 == 0o120000
-}
-
-fn write_archive_entry(destination: &Path, entry: &mut impl Read) -> Result<()> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut temp = NamedTempFile::new_in(parent)?;
-    std::io::copy(entry, temp.as_file_mut())?;
-    temp.as_file_mut().flush()?;
-    temp.as_file().sync_all()?;
-    for attempt in 0..6 {
-        match temp.persist(destination) {
-            Ok(_) => return Ok(()),
-            Err(error) => {
-                let retryable = cfg!(windows)
-                    && error.error.kind() == std::io::ErrorKind::PermissionDenied
-                    && attempt < 5;
-                let source = error.error;
-                let file = error.file;
-                if !retryable {
-                    return Err(CoreError::Io(source));
-                }
-                temp = file;
-                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
-            }
-        }
-    }
-    unreachable!("atomic persist retry loop always returns")
-}
-
-fn load_manifest<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 #[derive(Debug, Deserialize)]
 struct ApiSearchResponse {
     #[serde(default)]
@@ -532,18 +209,33 @@ struct ApiSearchHit {
     downloads: u64,
 }
 
-impl From<ApiSearchHit> for ModrinthProject {
+impl From<ApiSearchHit> for ContentProject {
     fn from(hit: ApiSearchHit) -> Self {
         Self {
             id: hit.project_id,
+            source: ContentSource::Modrinth,
             title: hit.title,
             description: hit.description,
             author: hit.author,
             categories: hit.categories,
             versions: hit.versions,
             downloads: hit.downloads,
+            downloadable: true,
         }
     }
+}
+
+fn extract_overrides(
+    archive_path: &Path,
+    game_dir: &Path,
+    control: &DownloadControl,
+) -> Result<usize> {
+    extract_archive_overrides(
+        archive_path,
+        game_dir,
+        &["overrides/".to_owned(), "client-overrides/".to_owned()],
+        control,
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -613,6 +305,7 @@ struct PackEnvironment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
     use zip::write::SimpleFileOptions;
 
     #[test]
@@ -732,7 +425,7 @@ impl ModrinthService {
         kind: ContentKind,
         minecraft_version: Option<&str>,
         loader: Option<&str>,
-    ) -> Result<ModrinthSearchResult> {
+    ) -> Result<ContentSearchResult> {
         let mut facets = vec![format!("project_type:{}", kind.as_str())];
         if let Some(version) = minecraft_version.filter(|value| !value.trim().is_empty()) {
             facets.push(format!("versions:{}", version.trim()));
@@ -753,7 +446,7 @@ impl ModrinthService {
             .append_pair("index", "relevance")
             .append_pair("facets", &facets_json);
         let response: ApiSearchResponse = self.network.fetch_json(url.as_str()).await?;
-        Ok(ModrinthSearchResult {
+        Ok(ContentSearchResult {
             hits: response.hits.into_iter().map(Into::into).collect(),
             total_hits: response.total_hits,
         })
@@ -801,9 +494,10 @@ impl ModrinthService {
             .await?;
         control.wait_active().await?;
 
-        let previous = self.replace_mod_record(
+        let previous = replace_mod_record(
             &request.layout,
             InstalledModRecord {
+                source: ContentSource::Modrinth,
                 project_id: request.project_id.clone(),
                 project_title: fallback_title(&request.project_title, &request.project_id),
                 version_id: version_id.clone(),
@@ -825,6 +519,7 @@ impl ModrinthService {
         }
 
         Ok(ContentInstallOutcome {
+            source: ContentSource::Modrinth,
             project_id: request.project_id,
             project_title: fallback_title(&request.project_title, "Modrinth 模组"),
             version_id,
@@ -939,9 +634,10 @@ impl ModrinthService {
         control.wait_active().await?;
         let downloaded_files = planned_files.len();
 
-        let manifest = ModpackManifest {
-            schema_version: 1,
-            pack: InstalledModpackRecord {
+        write_modpack_record(
+            &request.layout,
+            InstalledModpackRecord {
+                source: ContentSource::Modrinth,
                 project_id: request.project_id.clone(),
                 project_title: fallback_title(&request.project_title, &request.project_id),
                 version_id: version_id.clone(),
@@ -957,14 +653,10 @@ impl ModrinthService {
                 files: planned_files,
                 installed_at: Utc::now().to_rfc3339(),
             },
-        };
-        write_atomic(
-            request.layout.game_dir().join(MODPACK_MARKER),
-            &serde_json::to_vec_pretty(&manifest)?,
-        )
-        .map_err(|error| CoreError::Other(format!("保存整合包记录失败：{error}")))?;
+        )?;
 
         Ok(ContentInstallOutcome {
+            source: ContentSource::Modrinth,
             project_id: request.project_id,
             project_title: fallback_title(&request.project_title, "Modrinth 整合包"),
             version_id,
@@ -998,30 +690,5 @@ impl ModrinthService {
         }
         drop(path);
         Ok(url)
-    }
-
-    fn replace_mod_record(
-        &self,
-        layout: &ContentLayout,
-        record: InstalledModRecord,
-    ) -> Result<Option<String>> {
-        let marker_path = layout.game_dir().join(MODS_MARKER);
-        let mut manifest = load_manifest::<ModsManifest>(&marker_path).unwrap_or_default();
-        manifest.schema_version = manifest_schema_version();
-        let previous = manifest
-            .mods
-            .iter()
-            .find(|item| item.project_id == record.project_id)
-            .map(|item| item.filename.clone());
-        manifest
-            .mods
-            .retain(|item| item.project_id != record.project_id);
-        manifest.mods.push(record);
-        manifest
-            .mods
-            .sort_by(|left, right| left.project_id.cmp(&right.project_id));
-        write_atomic(&marker_path, &serde_json::to_vec_pretty(&manifest)?)
-            .map_err(|error| CoreError::Other(format!("保存模组记录失败：{error}")))?;
-        Ok(previous)
     }
 }

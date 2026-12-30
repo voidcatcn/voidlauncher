@@ -3,6 +3,8 @@ use std::sync::Arc;
 use launcher_platform::{AppPaths, CredentialStore, PlatformInfo};
 
 use crate::auth::AuthService;
+use crate::content::CURSEFORGE_API_KEY_ENTRY;
+use crate::curseforge::CurseForgeService;
 use crate::download::DownloadOptions;
 use crate::error::Result;
 use crate::install::Installer;
@@ -22,6 +24,7 @@ pub struct LauncherServices {
     network: NetworkService,
     installer: Arc<Installer>,
     modrinth: Arc<ModrinthService>,
+    curseforge: Arc<CurseForgeService>,
     auth: Arc<AuthService>,
     launch: Arc<LaunchService>,
 }
@@ -32,10 +35,36 @@ impl LauncherServices {
         credentials: Arc<dyn CredentialStore>,
         settings: &LauncherSettings,
     ) -> Result<Self> {
+        Self::new_with_curseforge_api_key(paths, credentials, settings, None)
+    }
+
+    pub fn new_with_curseforge_api_key(
+        paths: AppPaths,
+        credentials: Arc<dyn CredentialStore>,
+        settings: &LauncherSettings,
+        session_curseforge_api_key: Option<&str>,
+    ) -> Result<Self> {
         let platform = PlatformInfo::current();
         let network = NetworkService::new(Endpoints::default(), settings.use_bmclapi)?;
         let options = DownloadOptions::default().with_concurrency(settings.download_concurrency);
         let modrinth = Arc::new(ModrinthService::new(network.clone(), options.clone()));
+        let curseforge_api_key = session_curseforge_api_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| match credentials.get(CURSEFORGE_API_KEY_ENTRY) {
+                Ok(key) => key,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to read CurseForge API key from credential store");
+                    None
+                }
+            })
+            .or_else(|| std::env::var("CURSEFORGE_API_KEY").ok());
+        let curseforge = Arc::new(CurseForgeService::new(
+            network.clone(),
+            options.clone(),
+            curseforge_api_key,
+        ));
         let installer = Arc::new(Installer::new(network.clone(), options));
         let auth = Arc::new(AuthService::new(network.clone(), credentials.clone()));
         let launch = Arc::new(LaunchService::new(platform.clone()));
@@ -46,6 +75,7 @@ impl LauncherServices {
             network,
             installer,
             modrinth,
+            curseforge,
             auth,
             launch,
         })
@@ -68,6 +98,9 @@ impl LauncherServices {
     }
     pub fn modrinth(&self) -> &Arc<ModrinthService> {
         &self.modrinth
+    }
+    pub fn curseforge(&self) -> &Arc<CurseForgeService> {
+        &self.curseforge
     }
     pub fn auth(&self) -> &Arc<AuthService> {
         &self.auth

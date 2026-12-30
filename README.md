@@ -9,8 +9,9 @@
 - 原版正式版与快照版：解析 Mojang `version_manifest_v2.json` 与版本 JSON。
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
-- 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
+- 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验（CurseForge 旧文件缺少 SHA-1 时使用官方 MD5）、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
 - Modrinth 内容：搜索模组与整合包，按当前实例的 Minecraft 版本和 Fabric / Forge / NeoForge / Quilt 加载器筛选兼容版本；模组与整合包文件复用统一多线程下载队列，`.mrpack` 安全下载、校验并解压覆盖文件。
+- CurseForge 内容：通过官方 API 搜索模组与整合包，使用用户自己的 API Key；解析整合包 `manifest.json`、批量解析必需文件并下载，安全解压 `overrides`。作者禁止第三方分发的文件会明确报错，不绕过权限。
 - Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java，支持全盘扫描（带进度与取消）及下载 Java 8 / 17 / 21 / 25；下载按 GraalVM → Zulu → OpenJDK（Temurin）顺序显式回退，留空时按版本要求使用 Mojang Runtime 或系统 Java，Java 17 缺失时回退 Java 21。
 - 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector；离线账户支持 PNG 皮肤，并通过启动器管理的本地资源包生效。
 - 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
@@ -57,6 +58,16 @@ Modrinth 联网搜索与真实模组下载冒烟：
 cargo test -p launcher-core --test live_modrinth -- --ignored
 ```
 
+CurseForge 联网搜索冒烟（先设置环境变量 `CURSEFORGE_API_KEY`）：
+
+```powershell
+cargo test -p launcher-core --test live_curseforge -- --ignored
+```
+
+## CurseForge 前置条件
+
+CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios API Key，启动器不会内置共享密钥。请在设置页“CurseForge 内容源”中填写并保存；密钥优先写入系统凭据库，系统凭据库不可用时只保留本次会话。也可使用环境变量 `CURSEFORGE_API_KEY`。
+
 ## Microsoft 登录前置条件
 
 启动器不内置第三方 Azure 客户端 ID，也不应复用其他启动器的客户端 ID。使用 Microsoft 登录前：
@@ -70,9 +81,9 @@ cargo test -p launcher-core --test live_modrinth -- --ignored
 
 ## 首版边界
 
-- 暂不实现 Forge / NeoForge / Fabric / Quilt 加载器本体的下载安装；会识别并按现有元数据启动本机已有实例，并向其中安装兼容的 Modrinth 模组或整合包。
+- 暂不实现 Forge / NeoForge / Fabric / Quilt 加载器本体的下载安装；会识别并按现有元数据启动本机已有实例，并向其中安装兼容的 Modrinth 或 CurseForge 模组与整合包。
 - 暂不实现 `old_beta` / `old_alpha` 旧版本解析。
-- 暂不实现启动器自更新、新闻流、遥测与非 Modrinth 内容源。
+- 暂不实现启动器自更新、新闻流、遥测、CurseForge 以外的其他第三方内容源，也不在内容源之间静默回退。
 - 移除实例记录不会删除游戏目录；共享缓存按保守策略保留。
 - 核心扩展点保留为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook` 方向。
 

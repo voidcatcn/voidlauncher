@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use reqwest::header::ACCEPT;
 use reqwest::{Client, redirect::Policy};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
@@ -27,6 +28,7 @@ pub struct Endpoints {
     pub minecraft_login_url: String,
     pub minecraft_profile_url: String,
     pub modrinth_api_base: String,
+    pub curseforge_api_base: String,
 }
 
 impl Default for Endpoints {
@@ -55,6 +57,7 @@ impl Default for Endpoints {
                 "https://api.minecraftservices.com/authentication/login_with_xbox".into(),
             minecraft_profile_url: "https://api.minecraftservices.com/minecraft/profile".into(),
             modrinth_api_base: "https://api.modrinth.com".into(),
+            curseforge_api_base: "https://api.curseforge.com".into(),
         }
     }
 }
@@ -125,6 +128,41 @@ impl NetworkService {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    pub async fn fetch_json_with_headers<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        headers: &[(&'static str, &str)],
+    ) -> Result<T> {
+        validate_remote_url(url)?;
+        let mut request = self.client.get(url).header(ACCEPT, "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await?;
+        let bytes = response_bytes(response, url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn post_json_with_headers<B: Serialize, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &B,
+        headers: &[(&'static str, &str)],
+    ) -> Result<T> {
+        validate_remote_url(url)?;
+        let mut request = self
+            .client
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .json(body);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await?;
+        let bytes = response_bytes(response, url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub async fn fetch_verified(
         &self,
         url: &str,
@@ -169,6 +207,19 @@ impl NetworkService {
     }
 }
 
+async fn response_bytes(response: reqwest::Response, url: &str) -> Result<Vec<u8>> {
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        return Err(CoreError::HttpStatus {
+            status,
+            url: url.to_owned(),
+            body: truncate(&body, 512),
+        });
+    }
+    Ok(response.bytes().await?.to_vec())
+}
+
 pub fn validate_remote_url(value: &str) -> Result<Url> {
     let parsed = Url::parse(value).map_err(|error| CoreError::InvalidUrl(error.to_string()))?;
     let host = parsed.host_str().unwrap_or_default();
@@ -206,6 +257,7 @@ fn rewrite_to_bmclapi(official_url: &str, mirror_base: &str) -> Option<String> {
 pub fn hex_digest(bytes: &[u8], checksum: &Checksum) -> String {
     use sha1::Digest as _;
     match checksum {
+        Checksum::Md5(_) => hex::encode(md5::compute(bytes).0),
         Checksum::Sha1(_) => {
             let mut hasher = sha1::Sha1::new();
             hasher.update(bytes);

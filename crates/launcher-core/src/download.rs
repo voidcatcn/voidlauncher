@@ -1460,6 +1460,17 @@ async fn hash_file(path: PathBuf, checksum: Checksum) -> Result<String> {
         let mut file = std::fs::File::open(&path)?;
         let mut buffer = [0u8; 128 * 1024];
         match checksum {
+            Checksum::Md5(_) => {
+                let mut hasher = md5::Context::new();
+                loop {
+                    let read = file.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.consume(&buffer[..read]);
+                }
+                Ok(bytes_to_hex(&hasher.compute().0))
+            }
             Checksum::Sha1(_) => {
                 let mut hasher = sha1::Sha1::new();
                 loop {

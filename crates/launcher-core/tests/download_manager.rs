@@ -191,6 +191,14 @@ fn sha512_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn md5_hex(bytes: &[u8]) -> String {
+    md5::compute(bytes)
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn network() -> NetworkService {
     NetworkService::new(Endpoints::default(), false).expect("network")
 }
@@ -230,6 +238,28 @@ async fn downloads_small_file_with_sha512_checksum() {
         urls: vec![server.base_url.clone()],
         destination: destination.clone(),
         checksum: Checksum::Sha512(sha512_hex(&body)),
+        size: Some(body.len() as u64),
+        category: DownloadCategory::Mod,
+    };
+    manager
+        .download_all(vec![request], DownloadControl::new(), None)
+        .await
+        .expect("download");
+    assert_eq!(tokio::fs::read(&destination).await.expect("read"), body);
+}
+
+#[tokio::test]
+async fn downloads_small_file_with_md5_fallback_checksum() {
+    let body = b"curseforge md5 verification".to_vec();
+    let server = TestServer::start(body.clone(), true).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let destination = dir.path().join("file.bin");
+    let manager = DownloadManager::new(network(), DownloadOptions::default());
+    let request = DownloadRequest {
+        id: "md5".into(),
+        urls: vec![server.base_url.clone()],
+        destination: destination.clone(),
+        checksum: Checksum::Md5(md5_hex(&body)),
         size: Some(body.len() as u64),
         category: DownloadCategory::Mod,
     };

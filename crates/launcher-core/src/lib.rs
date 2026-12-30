@@ -1,4 +1,6 @@
 pub mod auth;
+pub mod content;
+pub mod curseforge;
 pub mod discovery;
 pub mod download;
 pub mod error;
@@ -15,6 +17,11 @@ pub mod skin;
 pub mod storage;
 
 pub use auth::{AuthService, AuthSession, offline_uuid};
+pub use content::{
+    CURSEFORGE_API_KEY_ENTRY, ContentInstallOutcome, ContentInstallRequest, ContentKind,
+    ContentProject, ContentSearchResult, ContentSource, InstalledModRecord, InstalledModpackRecord,
+};
+pub use curseforge::CurseForgeService;
 pub use discovery::{LocalLoader, LocalVersion, discover_local_versions};
 pub use download::{
     DownloadControl, DownloadEvent, DownloadManager, DownloadOptions, DownloadProgress,
@@ -30,9 +37,7 @@ pub use launch::{
 };
 pub use model::*;
 pub use modrinth::{
-    ContentInstallOutcome, ContentInstallRequest, ContentKind, InstalledModRecord,
-    InstalledModpackRecord, ModrinthProject, ModrinthSearchResult, ModrinthService,
-    normalize_modrinth_loader, resolve_instance_minecraft_version,
+    ModrinthService, normalize_modrinth_loader, resolve_instance_minecraft_version,
 };
 pub use network::{Endpoints, NetworkService};
 pub use services::LauncherServices;

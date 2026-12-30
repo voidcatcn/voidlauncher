@@ -52,6 +52,8 @@ pub enum CoreError {
     Authentication(String),
     #[error("Microsoft login requires a configured OAuth client id")]
     MissingMicrosoftClientId,
+    #[error("CurseForge API Key 尚未配置，请在设置页填写")]
+    MissingCurseForgeApiKey,
     #[error("unsafe archive entry: {0}")]
     UnsafeArchiveEntry(String),
     #[error("instance directory is already in use: {0}")]

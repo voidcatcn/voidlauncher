@@ -293,6 +293,7 @@ impl DownloadCategory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "algorithm", content = "value", rename_all = "lowercase")]
 pub enum Checksum {
+    Md5(String),
     Sha1(String),
     Sha256(String),
     Sha512(String),
@@ -301,12 +302,15 @@ pub enum Checksum {
 impl Checksum {
     pub fn expected_hex(&self) -> &str {
         match self {
-            Self::Sha1(value) | Self::Sha256(value) | Self::Sha512(value) => value,
+            Self::Md5(value) | Self::Sha1(value) | Self::Sha256(value) | Self::Sha512(value) => {
+                value
+            }
         }
     }
 
     pub fn algorithm_name(&self) -> &'static str {
         match self {
+            Self::Md5(_) => "md5",
             Self::Sha1(_) => "sha1",
             Self::Sha256(_) => "sha256",
             Self::Sha512(_) => "sha512",
@@ -315,6 +319,7 @@ impl Checksum {
 
     pub fn hex_length(&self) -> usize {
         match self {
+            Self::Md5(_) => 32,
             Self::Sha1(_) => 40,
             Self::Sha256(_) => 64,
             Self::Sha512(_) => 128,
