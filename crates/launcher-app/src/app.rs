@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Utc};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::*;
 use gpui_kit::component::{
@@ -234,6 +235,30 @@ struct RecentTask {
     detail: String,
     outcome: TaskOutcome,
     finished_at: chrono::DateTime<Local>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TaskCenterProgress {
+    bytes_downloaded: u64,
+    bytes_total: u64,
+    files_completed: usize,
+    files_total: usize,
+}
+
+impl TaskCenterProgress {
+    fn is_quantifiable(self) -> bool {
+        self.bytes_total > 0 || self.files_total > 0
+    }
+
+    fn fraction(self) -> f32 {
+        if self.bytes_total > 0 {
+            (self.bytes_downloaded as f32 / self.bytes_total as f32).clamp(0.0, 1.0)
+        } else if self.files_total > 0 {
+            (self.files_completed as f32 / self.files_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 struct LoaderInstallSelection {
@@ -600,6 +625,33 @@ impl LauncherApp {
                 .values()
                 .filter(|view| view.status == GameStatus::Running)
                 .count()
+    }
+
+    fn task_center_progress(&self) -> TaskCenterProgress {
+        let mut progress = TaskCenterProgress::default();
+        if self.download.active && self.download.stage.is_none() {
+            let download = self.download.progress;
+            if download.bytes_total > 0 {
+                progress.bytes_downloaded = progress
+                    .bytes_downloaded
+                    .saturating_add(download.bytes_downloaded.min(download.bytes_total));
+                progress.bytes_total = progress.bytes_total.saturating_add(download.bytes_total);
+            } else if download.total_files > 0 {
+                progress.files_completed = progress
+                    .files_completed
+                    .saturating_add(download.completed_files.min(download.total_files));
+                progress.files_total = progress.files_total.saturating_add(download.total_files);
+            }
+        }
+        if self.java_download.active
+            && let Some(total) = self.java_download.total.filter(|total| *total > 0)
+        {
+            progress.bytes_downloaded = progress
+                .bytes_downloaded
+                .saturating_add(self.java_download.downloaded.min(total));
+            progress.bytes_total = progress.bytes_total.saturating_add(total);
+        }
+        progress
     }
 
     fn record_recent_task(
@@ -3748,21 +3800,78 @@ impl LauncherApp {
         let danger = cx.theme().danger;
         let active_count = self.active_task_count();
         let recent_count = self.recent_tasks.len();
+        let overall_progress = self.task_center_progress();
+        let overall_percent = overall_progress.fraction() * 100.0;
+        let progress_summary = if overall_progress.is_quantifiable() {
+            if overall_progress.bytes_total > 0 {
+                format!(
+                    "总进度 {:.1}% · {} / {} · {active_count} 个任务进行中",
+                    overall_percent,
+                    format_bytes(overall_progress.bytes_downloaded),
+                    format_bytes(overall_progress.bytes_total)
+                )
+            } else {
+                format!(
+                    "总进度 {:.1}% · {}/{} 个文件 · {active_count} 个任务进行中",
+                    overall_percent, overall_progress.files_completed, overall_progress.files_total
+                )
+            }
+        } else if active_count > 0 {
+            format!("总进度 — · {active_count} 个任务进行中")
+        } else {
+            format!("总进度 — · 最近记录 {recent_count} 项")
+        };
 
-        let header = Self::card(cx).child(
+        let progress_ring = if overall_progress.is_quantifiable() {
+            Some(
+                ProgressCircle::new("tasks-overall-progress")
+                    .value(overall_percent)
+                    .color(primary)
+                    .size(px(76.))
+                    .accessibility_label("任务总进度")
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_bold()
+                            .child(format!("{overall_percent:.0}%")),
+                    )
+                    .into_any_element(),
+            )
+        } else if active_count > 0 {
+            Some(
+                ProgressCircle::new("tasks-overall-progress")
+                    .loading(true)
+                    .color(primary)
+                    .size(px(76.))
+                    .accessibility_label("任务总进度计算中")
+                    .child(div().text_sm().font_bold().child("—"))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let mut header_row = h_flex().w_full().gap_4().items_center();
+        if let Some(ring) = progress_ring {
+            header_row = header_row.child(ring);
+        }
+        header_row = header_row.child(
             v_flex()
                 .gap_1()
+                .min_w_0()
+                .flex_1()
                 .child(div().text_lg().font_bold().child("任务概览"))
                 .child(
                     div()
                         .text_sm()
-                        .text_color(muted_fg)
-                        .child(format!("进行中 {active_count} 项 · 最近记录 {recent_count} 项")),
+                        .font_bold()
+                        .text_color(primary)
+                        .child(progress_summary),
                 )
-                .child(div().text_xs().text_color(muted_fg).child(
-                    "下载、加载器安装、Java 下载与扫描、游戏启动和运行状态集中显示；历史记录仅在本次会话保留。",
-                )),
+                .child(div().text_xs().text_color(muted_fg).child(format!(
+                    "进行中 {active_count} 项 · 最近记录 {recent_count} 项 · 下载、加载器安装、Java 下载与扫描、游戏启动和运行状态集中显示"
+                ))),
         );
+        let header = Self::card(cx).child(header_row);
         let mut page = v_flex()
             .w_full()
             .gap_5()

@@ -32,7 +32,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 内容：接 Modrinth 与 CurseForge 官方 API，支持模组、`.mrpack` 与 CurseForge 整合包；默认自动合并两个来源，项目名与作者严格匹配且 GitHub / Discord 链接明确匹配时去重，优先保留 Modrinth 下载项。按当前实例的 Minecraft 版本与加载器筛选，复用统一下载队列与校验，写入前获取实例游戏目录独占锁。CurseForge API Key 由用户配置并写入系统凭据库，缺失或无效时明确报错。
 - 续传：`.part` + sidecar，可跨重启续传，支持暂停、继续、取消与重试。
 - Java：优先 Mojang 托管 Runtime，同时发现系统 Java；需要 Java 17 的版本在缺少 Java 17 时回退 Java 21；设置页允许用户选择或输入 Java 可执行文件/主目录、全盘扫描本地固定磁盘，并可按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载 JDK，回退必须显式告警。
-- 任务中心：UI 从统一任务状态派生下载安装、Java 下载、Java 扫描、游戏启动准备与运行中任务，复用既有取消 / 暂停 / 停止控制；完成、取消、失败事件写入本次会话的任务历史，历史不落盘。
+- 任务中心：UI 从统一任务状态派生下载安装、Java 下载、Java 扫描、游戏启动准备与运行中任务，聚合当前可量化下载的总字节进度并以 `ProgressCircle` 显示圆形总进度环；安装器、扫描与启动等不可量化阶段显示旋转环与“总进度 —”而非误报 100%。复用既有取消 / 暂停 / 停止控制；完成、取消、失败事件写入本次会话的任务历史，历史不落盘。
 - 生命周期：启动器单实例；不同游戏目录可并行启动，同一共享目录只允许一个运行进程。
 - 配置：JSON + schema 版本 + 原子写入 + 迁移；简体中文并保留 i18n key。
 - 首次启动：单页 OOBE 设置 Minecraft 根目录；`minecraft_root` 与 `onboarding_completed` 持久化到设置；更改只影响之后创建的实例。
