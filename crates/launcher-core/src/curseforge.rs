@@ -12,8 +12,9 @@ use zip::ZipArchive;
 use crate::content::{
     ContentInstallOutcome, ContentInstallRequest, ContentKind, ContentProject, ContentSearchResult,
     ContentSource, InstalledModRecord, InstalledModpackRecord, extract_archive_overrides,
-    fallback_title, lock_game_directory, replace_mod_record, safe_cache_segment, safe_filename,
-    safe_relative_path, validated_checksum, write_modpack_record,
+    fallback_title, lock_game_directory, normalize_discord_server, normalize_github_repo,
+    replace_mod_record, safe_cache_segment, safe_filename, safe_relative_path, validated_checksum,
+    write_modpack_record,
 };
 use crate::download::{
     DownloadControl, DownloadEvent, DownloadManager, DownloadOptions, DownloadRequest,
@@ -70,6 +71,30 @@ fn curseforge_loader_family(value: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn best_github_url(links: &CfModLinks) -> Option<String> {
+    [
+        links.source_url.as_deref(),
+        links.website_url.as_deref(),
+        links.issues_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|url| normalize_github_repo(url).is_some())
+    .map(ToOwned::to_owned)
+}
+
+fn best_discord_url(links: &CfModLinks) -> Option<String> {
+    [
+        links.discord_url.as_deref(),
+        links.website_url.as_deref(),
+        links.source_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|url| normalize_discord_server(url).is_some())
+    .map(ToOwned::to_owned)
 }
 
 fn unique_versions(values: impl Iterator<Item = String>) -> Vec<String> {
@@ -254,6 +279,21 @@ struct CfMod {
     categories: Vec<CfCategory>,
     #[serde(default)]
     latest_files_indexes: Vec<CfFileIndex>,
+    #[serde(default)]
+    links: CfModLinks,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CfModLinks {
+    #[serde(default)]
+    website_url: Option<String>,
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(default)]
+    issues_url: Option<String>,
+    #[serde(default)]
+    discord_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,12 +450,16 @@ impl CurseForgeService {
                         .iter()
                         .map(|index| index.game_version.clone()),
                 );
-                let author = project
+                let author_names = project
                     .authors
                     .iter()
-                    .map(|author| author.name.as_str())
+                    .map(|author| author.name.trim().to_owned())
                     .filter(|name| !name.trim().is_empty())
+                    .collect::<Vec<_>>();
+                let author = author_names
+                    .iter()
                     .take(2)
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join(", ");
                 let categories = project
@@ -429,14 +473,22 @@ impl CurseForgeService {
                     title: project.name,
                     description: project.summary.unwrap_or_default(),
                     author,
+                    authors: author_names,
+                    source_url: best_github_url(&project.links),
+                    discord_url: best_discord_url(&project.links),
                     categories,
                     versions,
                     downloads: project.download_count,
                     downloadable: project.allow_mod_distribution != Some(false),
+                    alternate_sources: Vec::new(),
                 }
             })
             .collect();
-        Ok(ContentSearchResult { hits, total_hits })
+        Ok(ContentSearchResult {
+            hits,
+            total_hits,
+            warnings: Vec::new(),
+        })
     }
 
     pub async fn install_mod(

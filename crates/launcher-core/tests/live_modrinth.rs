@@ -15,6 +15,12 @@ async fn searches_mods_and_modpacks_from_modrinth() {
         .expect("mod search");
     assert!(!mods.hits.is_empty());
     assert!(mods.total_hits > 0);
+    assert!(mods.hits.iter().any(|project| {
+        project
+            .source_url
+            .as_deref()
+            .is_some_and(|url| url.contains("github.com"))
+    }));
 
     let modpacks = service
         .search(

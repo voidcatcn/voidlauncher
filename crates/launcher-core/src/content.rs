@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -5,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use launcher_platform::{InstanceLock, write_atomic};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use url::Url;
 use zip::ZipArchive;
 
 use crate::download::DownloadControl;
@@ -40,6 +42,40 @@ impl ContentSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContentSearchMode {
+    #[default]
+    Merged,
+    Modrinth,
+    CurseForge,
+}
+
+impl ContentSearchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Modrinth => "modrinth",
+            Self::CurseForge => "curseforge",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merged => "自动合并",
+            Self::Modrinth => "Modrinth",
+            Self::CurseForge => "CurseForge",
+        }
+    }
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Merged => "自动合并内容",
+            Self::Modrinth => "Modrinth 内容",
+            Self::CurseForge => "CurseForge 内容",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
@@ -70,16 +106,181 @@ pub struct ContentProject {
     pub title: String,
     pub description: String,
     pub author: String,
+    pub authors: Vec<String>,
+    pub source_url: Option<String>,
+    pub discord_url: Option<String>,
     pub categories: Vec<String>,
     pub versions: Vec<String>,
     pub downloads: u64,
     pub downloadable: bool,
+    pub alternate_sources: Vec<ContentSource>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ContentSearchResult {
     pub hits: Vec<ContentProject>,
     pub total_hits: usize,
+    pub warnings: Vec<String>,
+}
+
+pub fn merge_content_results(
+    modrinth: ContentSearchResult,
+    curseforge: Option<ContentSearchResult>,
+    additional_warnings: Vec<String>,
+) -> ContentSearchResult {
+    let ContentSearchResult {
+        mut hits,
+        total_hits: modrinth_total,
+        mut warnings,
+    } = modrinth;
+    warnings.extend(additional_warnings);
+    let Some(curseforge) = curseforge else {
+        return ContentSearchResult {
+            hits,
+            total_hits: modrinth_total,
+            warnings,
+        };
+    };
+    let ContentSearchResult {
+        hits: curseforge_hits,
+        total_hits: curseforge_total,
+        warnings: curseforge_warnings,
+    } = curseforge;
+    warnings.extend(curseforge_warnings);
+    let mut merged_count = 0usize;
+    for candidate in curseforge_hits {
+        if let Some(existing) = hits.iter_mut().find(|project| {
+            project.source == ContentSource::Modrinth && projects_match(project, &candidate)
+        }) {
+            if !existing.alternate_sources.contains(&candidate.source) {
+                existing.alternate_sources.push(candidate.source);
+            }
+            merged_count += 1;
+        } else {
+            hits.push(candidate);
+        }
+    }
+    ContentSearchResult {
+        hits,
+        total_hits: modrinth_total
+            .saturating_add(curseforge_total)
+            .saturating_sub(merged_count),
+        warnings,
+    }
+}
+
+fn projects_match(modrinth: &ContentProject, curseforge: &ContentProject) -> bool {
+    strict_text_key(&modrinth.title) == strict_text_key(&curseforge.title)
+        && authors_strictly_match(modrinth, curseforge)
+        && links_match(modrinth, curseforge)
+}
+
+fn strict_text_key(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn authors_strictly_match(left: &ContentProject, right: &ContentProject) -> bool {
+    let left_keys = author_keys(left);
+    let right_keys = author_keys(right);
+    !left_keys.is_empty() && !left_keys.is_disjoint(&right_keys)
+}
+
+fn author_keys(project: &ContentProject) -> HashSet<String> {
+    let mut keys = project
+        .authors
+        .iter()
+        .map(|author| strict_text_key(author))
+        .filter(|author| !author.is_empty())
+        .collect::<HashSet<_>>();
+    if keys.is_empty() {
+        let author = strict_text_key(&project.author);
+        if !author.is_empty() {
+            keys.insert(author);
+        }
+    }
+    keys
+}
+
+fn links_match(left: &ContentProject, right: &ContentProject) -> bool {
+    let github_match = match (
+        left.source_url.as_deref().and_then(normalize_github_repo),
+        right.source_url.as_deref().and_then(normalize_github_repo),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    };
+    let discord_match = match (
+        left.discord_url
+            .as_deref()
+            .and_then(normalize_discord_server),
+        right
+            .discord_url
+            .as_deref()
+            .and_then(normalize_discord_server),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    };
+    github_match || discord_match
+}
+
+pub(crate) fn normalize_github_repo(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(repository) = value.strip_prefix("git@github.com:") {
+        let repository = repository.trim_end_matches('/').trim_end_matches(".git");
+        let mut parts = repository.split('/');
+        let owner = parts.next()?.trim();
+        let name = parts.next()?.trim();
+        if owner.is_empty() || name.is_empty() {
+            return None;
+        }
+        return Some(format!("{}/{}", owner.to_lowercase(), name.to_lowercase()));
+    }
+    let url = Url::parse(value).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !matches!(host.as_str(), "github.com" | "www.github.com") {
+        return None;
+    }
+    let segments = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let owner = segments.first()?.trim();
+    let name = segments.get(1)?.trim_end_matches(".git").trim();
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", owner.to_lowercase(), name.to_lowercase()))
+}
+
+pub(crate) fn normalize_discord_server(value: &str) -> Option<String> {
+    let url = Url::parse(value.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let segments = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    match host.as_str() {
+        "discord.gg" | "www.discord.gg" => {
+            if segments.first().copied() == Some("invite") {
+                segments.get(1).map(|code| format!("invite:{code}"))
+            } else {
+                segments.first().map(|code| format!("invite:{code}"))
+            }
+        }
+        "discord.com" | "www.discord.com" | "discordapp.com" | "www.discordapp.com" => {
+            match segments.first().copied() {
+                Some("invite") => segments.get(1).map(|code| format!("invite:{code}")),
+                Some("channels") => segments.get(1).map(|guild| format!("guild:{guild}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +622,177 @@ fn load_manifest<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_duplicate_projects_and_prefers_modrinth() {
+        let modrinth = test_project(
+            ContentSource::Modrinth,
+            "Sodium",
+            &["jellysquid3"],
+            Some("https://github.com/CaffeineMC/sodium"),
+            None,
+        );
+        let curseforge = test_project(
+            ContentSource::CurseForge,
+            " sodium ",
+            &["CaffeineMC", "jellysquid3"],
+            Some("https://www.github.com/CaffeineMC/sodium.git/"),
+            None,
+        );
+        let merged = merge_content_results(
+            ContentSearchResult {
+                hits: vec![modrinth],
+                total_hits: 1,
+                warnings: Vec::new(),
+            },
+            Some(ContentSearchResult {
+                hits: vec![curseforge],
+                total_hits: 1,
+                warnings: Vec::new(),
+            }),
+            Vec::new(),
+        );
+        assert_eq!(merged.hits.len(), 1);
+        assert_eq!(merged.hits[0].source, ContentSource::Modrinth);
+        assert_eq!(
+            merged.hits[0].alternate_sources,
+            vec![ContentSource::CurseForge]
+        );
+        assert_eq!(merged.total_hits, 1);
+    }
+
+    #[test]
+    fn does_not_merge_without_strict_identity_and_matching_link() {
+        let modrinth = test_project(
+            ContentSource::Modrinth,
+            "Sodium",
+            &["jellysquid3"],
+            Some("https://github.com/CaffeineMC/sodium"),
+            None,
+        );
+        let no_link = test_project(
+            ContentSource::CurseForge,
+            "Sodium",
+            &["jellysquid3"],
+            None,
+            None,
+        );
+        let wrong_author = test_project(
+            ContentSource::CurseForge,
+            "Sodium",
+            &["someone-else"],
+            Some("https://github.com/CaffeineMC/sodium"),
+            None,
+        );
+        let wrong_title = test_project(
+            ContentSource::CurseForge,
+            "Sodium Extra",
+            &["jellysquid3"],
+            Some("https://github.com/CaffeineMC/sodium"),
+            None,
+        );
+        let merged = merge_content_results(
+            ContentSearchResult {
+                hits: vec![modrinth],
+                total_hits: 1,
+                warnings: Vec::new(),
+            },
+            Some(ContentSearchResult {
+                hits: vec![no_link, wrong_author, wrong_title],
+                total_hits: 3,
+                warnings: Vec::new(),
+            }),
+            Vec::new(),
+        );
+        assert_eq!(merged.hits.len(), 4);
+        assert!(merged.hits[0].alternate_sources.is_empty());
+        assert_eq!(merged.total_hits, 4);
+    }
+
+    #[test]
+    fn merges_by_matching_discord_server_when_github_is_absent() {
+        let modrinth = test_project(
+            ContentSource::Modrinth,
+            "Example Mod",
+            &["Author"],
+            None,
+            Some("https://discord.gg/AbC123"),
+        );
+        let curseforge = test_project(
+            ContentSource::CurseForge,
+            "example mod",
+            &["Author"],
+            None,
+            Some("https://discord.com/invite/AbC123"),
+        );
+        let merged = merge_content_results(
+            ContentSearchResult {
+                hits: vec![modrinth],
+                total_hits: 1,
+                warnings: Vec::new(),
+            },
+            Some(ContentSearchResult {
+                hits: vec![curseforge],
+                total_hits: 1,
+                warnings: Vec::new(),
+            }),
+            Vec::new(),
+        );
+        assert_eq!(merged.hits.len(), 1);
+        assert_eq!(merged.hits[0].source, ContentSource::Modrinth);
+        assert_eq!(
+            merged.hits[0].alternate_sources,
+            vec![ContentSource::CurseForge]
+        );
+    }
+
+    #[test]
+    fn normalizes_github_repositories_and_discord_servers() {
+        assert_eq!(
+            normalize_github_repo("https://github.com/Owner/Repo.git/"),
+            Some("owner/repo".into())
+        );
+        assert_eq!(
+            normalize_github_repo("git@github.com:Owner/Repo.git"),
+            Some("owner/repo".into())
+        );
+        assert_eq!(
+            normalize_discord_server("https://discord.gg/AbC123"),
+            Some("invite:AbC123".into())
+        );
+        assert_eq!(
+            normalize_discord_server("https://discord.com/invite/AbC123"),
+            Some("invite:AbC123".into())
+        );
+        assert_eq!(
+            normalize_discord_server("https://discord.com/channels/123/456"),
+            Some("guild:123".into())
+        );
+    }
+
+    fn test_project(
+        source: ContentSource,
+        title: &str,
+        authors: &[&str],
+        source_url: Option<&str>,
+        discord_url: Option<&str>,
+    ) -> ContentProject {
+        ContentProject {
+            id: format!("{}-{title}", source.as_str()),
+            source,
+            title: title.into(),
+            description: String::new(),
+            author: authors.first().copied().unwrap_or_default().into(),
+            authors: authors.iter().map(|author| (*author).into()).collect(),
+            source_url: source_url.map(ToOwned::to_owned),
+            discord_url: discord_url.map(ToOwned::to_owned),
+            categories: Vec::new(),
+            versions: Vec::new(),
+            downloads: 0,
+            downloadable: true,
+            alternate_sources: Vec::new(),
+        }
+    }
 
     #[test]
     fn legacy_markers_without_source_default_to_modrinth() {

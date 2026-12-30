@@ -22,7 +22,8 @@ pub use auth::{
 };
 pub use content::{
     CURSEFORGE_API_KEY_ENTRY, ContentInstallOutcome, ContentInstallRequest, ContentKind,
-    ContentProject, ContentSearchResult, ContentSource, InstalledModRecord, InstalledModpackRecord,
+    ContentProject, ContentSearchMode, ContentSearchResult, ContentSource, InstalledModRecord,
+    InstalledModpackRecord, merge_content_results,
 };
 pub use curseforge::CurseForgeService;
 pub use discovery::{LocalLoader, LocalVersion, discover_local_versions};

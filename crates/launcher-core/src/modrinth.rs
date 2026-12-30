@@ -216,13 +216,30 @@ impl From<ApiSearchHit> for ContentProject {
             source: ContentSource::Modrinth,
             title: hit.title,
             description: hit.description,
+            authors: if hit.author.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![hit.author.clone()]
+            },
             author: hit.author,
+            source_url: None,
+            discord_url: None,
             categories: hit.categories,
             versions: hit.versions,
             downloads: hit.downloads,
             downloadable: true,
+            alternate_sources: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiProjectDetail {
+    id: String,
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(default)]
+    discord_url: Option<String>,
 }
 
 fn extract_overrides(
@@ -446,10 +463,55 @@ impl ModrinthService {
             .append_pair("index", "relevance")
             .append_pair("facets", &facets_json);
         let response: ApiSearchResponse = self.network.fetch_json(url.as_str()).await?;
+        let mut hits = response
+            .hits
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<ContentProject>>();
+        self.attach_project_links(&mut hits).await;
         Ok(ContentSearchResult {
-            hits: response.hits.into_iter().map(Into::into).collect(),
+            hits,
             total_hits: response.total_hits,
+            warnings: Vec::new(),
         })
+    }
+
+    async fn attach_project_links(&self, hits: &mut [ContentProject]) {
+        if hits.is_empty() {
+            return;
+        }
+        let ids = hits
+            .iter()
+            .map(|project| project.id.as_str())
+            .collect::<Vec<_>>();
+        let Ok(ids_json) = serde_json::to_string(&ids) else {
+            return;
+        };
+        let Ok(mut url) = self.api_url(&["v2", "projects"]) else {
+            return;
+        };
+        url.query_pairs_mut().append_pair("ids", &ids_json);
+        let details = match self
+            .network
+            .fetch_json::<Vec<ApiProjectDetail>>(url.as_str())
+            .await
+        {
+            Ok(details) => details,
+            Err(error) => {
+                tracing::warn!(%error, "failed to fetch Modrinth project links");
+                return;
+            }
+        };
+        let mut by_id = details
+            .into_iter()
+            .map(|detail| (detail.id.clone(), detail))
+            .collect::<HashMap<_, _>>();
+        for project in hits {
+            if let Some(detail) = by_id.remove(&project.id) {
+                project.source_url = detail.source_url.filter(|value| !value.trim().is_empty());
+                project.discord_url = detail.discord_url.filter(|value| !value.trim().is_empty());
+            }
+        }
     }
 
     pub async fn install_mod(

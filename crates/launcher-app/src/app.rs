@@ -22,14 +22,14 @@ use gpui_kit::*;
 use launcher_core::{
     AccountKind, AccountRecord, AccountsFile, AuthSession, CURSEFORGE_API_KEY_ENTRY,
     ContentInstallOutcome, ContentInstallRequest, ContentKind, ContentLayout, ContentProject,
-    ContentSearchResult, ContentSource, CoreError, DownloadControl, DownloadEvent,
-    DownloadProgress, DownloadedJava, GameDirectoryMode, GameStatus, InstallRequest,
+    ContentSearchMode, ContentSearchResult, ContentSource, CoreError, DownloadControl,
+    DownloadEvent, DownloadProgress, DownloadedJava, GameDirectoryMode, GameStatus, InstallRequest,
     InstalledVersion, InstanceRecord, InstanceSource, InstancesFile, JavaDownloadEvent,
     JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService, LauncherServices,
     LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
-    discover_local_versions, effective_microsoft_client_id, normalize_modrinth_loader,
-    resolve_instance_minecraft_version, save_accounts, save_instances, save_settings, skin,
-    split_arguments,
+    discover_local_versions, effective_microsoft_client_id, merge_content_results,
+    normalize_modrinth_loader, resolve_instance_minecraft_version, save_accounts, save_instances,
+    save_settings, skin, split_arguments,
 };
 use launcher_platform::{
     AppPaths, ArchKind, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress,
@@ -197,7 +197,7 @@ enum UiEvent {
     },
     ContentSearchFinished {
         request_id: u64,
-        source: ContentSource,
+        mode: ContentSearchMode,
         kind: ContentKind,
         result: std::result::Result<ContentSearchResult, TaskError>,
     },
@@ -257,9 +257,10 @@ pub struct LauncherApp {
     versions_loaded: bool,
     versions_loading: bool,
     show_snapshots: bool,
-    content_source: ContentSource,
+    content_search_mode: ContentSearchMode,
     content_kind: ContentKind,
     content_results: Vec<ContentProject>,
+    content_warnings: Vec<String>,
     content_total_hits: usize,
     content_loaded: bool,
     content_loading: bool,
@@ -468,9 +469,10 @@ impl LauncherApp {
             versions_loaded: false,
             versions_loading: false,
             show_snapshots: false,
-            content_source: ContentSource::Modrinth,
+            content_search_mode: ContentSearchMode::Merged,
             content_kind: ContentKind::Mod,
             content_results: Vec::new(),
+            content_warnings: Vec::new(),
             content_total_hits: 0,
             content_loaded: false,
             content_loading: false,
@@ -573,42 +575,55 @@ impl LauncherApp {
             }
             UiEvent::ContentSearchFinished {
                 request_id,
-                source,
+                mode,
                 kind,
                 result,
             } => {
                 if request_id == self.content_search_request
-                    && source == self.content_source
+                    && mode == self.content_search_mode
                     && kind == self.content_kind
                 {
                     self.content_loading = false;
                     match result {
                         Ok(search) => {
-                            self.content_results = search.hits;
-                            self.content_total_hits = search.total_hits;
+                            let ContentSearchResult {
+                                hits,
+                                total_hits,
+                                warnings,
+                            } = search;
+                            self.content_results = hits;
+                            self.content_total_hits = total_hits;
+                            self.content_warnings = warnings.clone();
                             self.content_loaded = true;
                             let count = self.content_results.len();
-                            self.set_notice(
-                                NoticeKind::Success,
-                                format!(
-                                    "{} {}搜索完成：找到 {} 项，显示前 {count} 项",
-                                    source.label(),
-                                    kind.label(),
-                                    search.total_hits
-                                ),
+                            let summary = format!(
+                                "{} {}搜索完成：找到 {} 项，显示前 {count} 项",
+                                mode.label(),
+                                kind.label(),
+                                total_hits
                             );
+                            if warnings.is_empty() {
+                                self.set_notice(NoticeKind::Success, summary);
+                            } else {
+                                self.set_notice(
+                                    NoticeKind::Warning,
+                                    format!("{summary}；{}", warnings.join("；")),
+                                );
+                            }
                         }
                         Err(TaskError::Cancelled) => {
+                            self.content_warnings.clear();
                             self.set_notice(
                                 NoticeKind::Info,
-                                format!("{} 搜索已取消", source.label()),
+                                format!("{} 搜索已取消", mode.label()),
                             );
                         }
                         Err(TaskError::Message(error)) => {
                             self.content_loaded = false;
+                            self.content_warnings.clear();
                             self.set_notice(
                                 NoticeKind::Error,
-                                format!("{} 搜索失败：{error}", source.label()),
+                                format!("{} 搜索失败：{error}", mode.label()),
                             );
                         }
                     }
@@ -1147,6 +1162,7 @@ impl LauncherApp {
         self.content_search_request = self.content_search_request.wrapping_add(1);
         self.content_results.clear();
         self.content_total_hits = 0;
+        self.content_warnings.clear();
         self.content_loaded = false;
         self.content_loading = false;
     }
@@ -1156,9 +1172,10 @@ impl LauncherApp {
             return;
         }
         let query = input_value(&self.inputs.content_search, cx);
-        let source = self.content_source;
+        let mode = self.content_search_mode;
         let kind = self.content_kind;
-        if source == ContentSource::CurseForge && !self.curseforge_api_key_configured {
+        let curseforge_enabled = self.curseforge_api_key_configured;
+        if mode == ContentSearchMode::CurseForge && !curseforge_enabled {
             self.invalidate_content_search();
             self.set_notice(
                 NoticeKind::Error,
@@ -1176,15 +1193,72 @@ impl LauncherApp {
         self.content_loaded = false;
         self.content_results.clear();
         self.content_total_hits = 0;
+        self.content_warnings.clear();
         self.set_notice(
             NoticeKind::Info,
-            format!("正在搜索 {} {}…", source.label(), kind.label()),
+            format!(
+                "{}…",
+                if mode == ContentSearchMode::Merged {
+                    format!("正在搜索并合并 Modrinth 与 CurseForge {}", kind.label())
+                } else {
+                    format!("正在搜索 {} {}", mode.label(), kind.label())
+                }
+            ),
         );
         let services = self.services.clone();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let result = match source {
-                ContentSource::Modrinth => {
+            let result = match mode {
+                ContentSearchMode::Merged => {
+                    if curseforge_enabled {
+                        let (modrinth_result, curseforge_result) = tokio::join!(
+                            services.modrinth().search(
+                                &query,
+                                kind,
+                                minecraft_version.as_deref(),
+                                loader.as_deref(),
+                            ),
+                            services.curseforge().search(
+                                &query,
+                                kind,
+                                minecraft_version.as_deref(),
+                                loader.as_deref(),
+                            )
+                        );
+                        match modrinth_result {
+                            Ok(modrinth) => {
+                                let mut warnings = Vec::new();
+                                let curseforge = match curseforge_result {
+                                    Ok(curseforge) => Some(curseforge),
+                                    Err(error) => {
+                                        warnings.push(format!("CurseForge 搜索失败：{error}"));
+                                        None
+                                    }
+                                };
+                                Ok(merge_content_results(modrinth, curseforge, warnings))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        services
+                            .modrinth()
+                            .search(
+                                &query,
+                                kind,
+                                minecraft_version.as_deref(),
+                                loader.as_deref(),
+                            )
+                            .await
+                            .map(|modrinth| {
+                                merge_content_results(
+                                    modrinth,
+                                    None,
+                                    vec!["未配置 CurseForge API Key，自动合并当前仅显示 Modrinth 结果".into()],
+                                )
+                            })
+                    }
+                }
+                ContentSearchMode::Modrinth => {
                     services
                         .modrinth()
                         .search(
@@ -1195,7 +1269,7 @@ impl LauncherApp {
                         )
                         .await
                 }
-                ContentSource::CurseForge => {
+                ContentSearchMode::CurseForge => {
                     services
                         .curseforge()
                         .search(
@@ -1210,7 +1284,7 @@ impl LauncherApp {
             .map_err(|error| TaskError::Message(error.to_string()));
             let _ = tx.send(UiEvent::ContentSearchFinished {
                 request_id,
-                source,
+                mode,
                 kind,
                 result,
             });
@@ -1218,13 +1292,14 @@ impl LauncherApp {
         cx.notify();
     }
 
-    fn set_content_source(&mut self, source: ContentSource, cx: &mut Context<Self>) {
-        if self.content_source == source {
+    fn set_content_search_mode(&mut self, mode: ContentSearchMode, cx: &mut Context<Self>) {
+        if self.content_search_mode == mode {
             return;
         }
-        self.content_source = source;
+        self.content_search_mode = mode;
         self.content_results.clear();
         self.content_total_hits = 0;
+        self.content_warnings.clear();
         self.content_loaded = false;
         self.content_search_request = self.content_search_request.wrapping_add(1);
         self.search_content(cx);
@@ -1237,6 +1312,7 @@ impl LauncherApp {
         self.content_kind = kind;
         self.content_results.clear();
         self.content_total_hits = 0;
+        self.content_warnings.clear();
         self.content_loaded = false;
         self.content_search_request = self.content_search_request.wrapping_add(1);
         self.search_content(cx);
@@ -3802,27 +3878,31 @@ impl LauncherApp {
             .as_deref()
             .and_then(|id| self.instances.get(id));
 
-        let source_index = match self.content_source {
-            ContentSource::Modrinth => 0usize,
-            ContentSource::CurseForge => 1usize,
+        let mode_index = match self.content_search_mode {
+            ContentSearchMode::Merged => 0usize,
+            ContentSearchMode::Modrinth => 1usize,
+            ContentSearchMode::CurseForge => 2usize,
         };
-        let source_choices = RadioGroup::horizontal("content-source")
+        let mode_choices = RadioGroup::horizontal("content-search-mode")
             .gap_4()
-            .selected_index(Some(source_index))
+            .selected_index(Some(mode_index))
             .disabled(self.content_loading || self.download.active)
             .on_click(cx.listener(|this, index: &usize, _, cx| {
-                this.set_content_source(
+                this.set_content_search_mode(
                     if *index == 0 {
-                        ContentSource::Modrinth
+                        ContentSearchMode::Merged
+                    } else if *index == 1 {
+                        ContentSearchMode::Modrinth
                     } else {
-                        ContentSource::CurseForge
+                        ContentSearchMode::CurseForge
                     },
                     cx,
                 );
             }))
             .children([
-                Radio::new("content-source-modrinth").label("Modrinth"),
-                Radio::new("content-source-curseforge").label("CurseForge"),
+                Radio::new("content-mode-merged").label("自动合并"),
+                Radio::new("content-mode-modrinth").label("Modrinth"),
+                Radio::new("content-mode-curseforge").label("CurseForge"),
             ]);
         let kind_index = match self.content_kind {
             ContentKind::Mod => 0usize,
@@ -3848,26 +3928,35 @@ impl LauncherApp {
             ]);
 
         let search_summary = if self.content_loading {
-            format!(
-                "正在从 {} 获取{}…",
-                self.content_source.label(),
-                self.content_kind.label()
-            )
+            if self.content_search_mode == ContentSearchMode::Merged {
+                format!(
+                    "正在搜索并合并 Modrinth 与 CurseForge {}…",
+                    self.content_kind.label()
+                )
+            } else {
+                format!(
+                    "正在从 {} 获取{}…",
+                    self.content_search_mode.label(),
+                    self.content_kind.label()
+                )
+            }
         } else if self.content_loaded {
             format!(
                 "{} 返回 {} 项，当前显示前 {} 项",
-                self.content_source.label(),
+                self.content_search_mode.label(),
                 self.content_total_hits,
                 self.content_results.len()
             )
-        } else if self.content_source == ContentSource::CurseForge
+        } else if self.content_search_mode == ContentSearchMode::CurseForge
             && !self.curseforge_api_key_configured
         {
             "需要先在设置页配置 CurseForge API Key".into()
+        } else if self.content_search_mode == ContentSearchMode::Merged {
+            "合并搜索 Modrinth 与 CurseForge；GitHub / Discord、作者和项目名严格匹配的重复项优先使用 Modrinth".into()
         } else {
             format!(
                 "从 {} 搜索并按当前实例的 Minecraft 版本与加载器筛选",
-                self.content_source.label()
+                self.content_search_mode.label()
             )
         };
         let search_card = Self::card(cx)
@@ -3887,7 +3976,7 @@ impl LauncherApp {
                                 div()
                                     .text_lg()
                                     .font_bold()
-                                    .child(format!("{} 内容", self.content_source.label())),
+                                    .child(self.content_search_mode.heading()),
                             )
                             .child(div().text_sm().text_color(muted_fg).child(search_summary)),
                     )
@@ -3899,8 +3988,8 @@ impl LauncherApp {
                             .child(
                                 v_flex()
                                     .gap_2()
-                                    .child(div().text_xs().child("内容源"))
-                                    .child(source_choices),
+                                    .child(div().text_xs().child("搜索方式"))
+                                    .child(mode_choices),
                             )
                             .child(
                                 v_flex()
@@ -4021,6 +4110,28 @@ impl LauncherApp {
         if let Some(download_card) = self.render_download_card(cx) {
             page = page.child(download_card);
         }
+        if !self.content_warnings.is_empty() {
+            page = page.child(reveal(
+                "content-source-warnings",
+                40,
+                div()
+                    .w_full()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(warning.opacity(0.35))
+                    .bg(warning.opacity(0.10))
+                    .px_4()
+                    .py_3()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().text_sm().font_bold().child("内容源提示"))
+                            .children(self.content_warnings.iter().map(|warning| {
+                                div().text_xs().text_color(muted_fg).child(warning.clone())
+                            })),
+                    ),
+            ));
+        }
 
         if self.content_loading {
             page = page.child(reveal(
@@ -4032,7 +4143,7 @@ impl LauncherApp {
                         .child(
                             div()
                                 .font_bold()
-                                .child(format!("正在搜索 {}", self.content_source.label())),
+                                .child(format!("正在搜索 {}", self.content_search_mode.label())),
                         )
                         .child(
                             div()
@@ -4043,7 +4154,7 @@ impl LauncherApp {
                 ),
             ));
         } else if !self.content_loaded {
-            let (title, detail) = if self.content_source == ContentSource::CurseForge
+            let (title, detail) = if self.content_search_mode == ContentSearchMode::CurseForge
                 && !self.curseforge_api_key_configured
             {
                 (
@@ -4084,10 +4195,7 @@ impl LauncherApp {
                 ),
             ));
         } else {
-            let can_install = target.is_some()
-                && !self.download.active
-                && (self.content_source != ContentSource::CurseForge
-                    || self.curseforge_api_key_configured);
+            let can_install = target.is_some() && !self.download.active;
             let target_version = target.as_ref().map(|(_, version, _)| version.clone());
             let cards = self
                 .content_results
@@ -4103,6 +4211,21 @@ impl LauncherApp {
                             .iter()
                             .any(|candidate| candidate == version)
                     });
+                    let requires_curseforge_key = project.source == ContentSource::CurseForge
+                        && !self.curseforge_api_key_configured;
+                    let merged_sources = project
+                        .alternate_sources
+                        .iter()
+                        .map(|source| source.label())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let merged_badge =
+                        (!merged_sources.is_empty()).then(|| format!("已合并 {merged_sources}"));
+                    let source_summary = if merged_sources.is_empty() {
+                        project.source.label().to_owned()
+                    } else {
+                        format!("主源 {} · 已合并 {merged_sources}", project.source.label())
+                    };
                     let avatar = first_visible_char(&project.title);
                     let description = if project.description.trim().is_empty() {
                         "没有提供简介".to_owned()
@@ -4164,6 +4287,9 @@ impl LauncherApp {
                                             .when(!installing && compatible, |row| {
                                                 row.child(status_badge("适配当前实例", success))
                                             })
+                                            .when_some(merged_badge, |row, label| {
+                                                row.child(status_badge(label, primary))
+                                            })
                                             .when(!project.downloadable, |row| {
                                                 row.child(status_badge("不可直接下载", warning))
                                             }),
@@ -4177,9 +4303,8 @@ impl LauncherApp {
                                             .children(category_badges),
                                     )
                                     .child(div().text_xs().text_color(muted_fg).child(format!(
-                                        "{author} · {} 次下载 · {}",
-                                        format_download_count(project.downloads),
-                                        project.source.label()
+                                        "{author} · {} 次下载 · {source_summary}",
+                                        format_download_count(project.downloads)
                                     ))),
                             )
                             .child(
@@ -4187,7 +4312,12 @@ impl LauncherApp {
                                     .toolbar_action()
                                     .primary()
                                     .label("安装")
-                                    .disabled(!can_install || installing || !project.downloadable)
+                                    .disabled(
+                                        !can_install
+                                            || installing
+                                            || !project.downloadable
+                                            || requires_curseforge_key,
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.install_content_project(install_project.clone(), cx)
                                     })),

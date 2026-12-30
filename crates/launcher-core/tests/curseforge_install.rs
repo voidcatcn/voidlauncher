@@ -168,7 +168,11 @@ async fn searches_and_installs_curseforge_mods_and_modpacks() {
                 "allowModDistribution": true,
                 "authors": [{ "name": "Tester" }],
                 "categories": [{ "name": "Optimization" }],
-                "latestFilesIndexes": [{ "gameVersion": "1.20.1", "modLoader": 4 }]
+                "latestFilesIndexes": [{ "gameVersion": "1.20.1", "modLoader": 4 }],
+                "links": {
+                    "sourceUrl": "https://github.com/example/test-mod",
+                    "websiteUrl": "https://discord.gg/TestServer"
+                }
             }],
             "pagination": { "index": 0, "pageSize": 20, "resultCount": 1, "totalCount": 1 }
         }))
@@ -254,6 +258,14 @@ async fn searches_and_installs_curseforge_mods_and_modpacks() {
         .expect("search");
     assert_eq!(search.total_hits, 1);
     assert_eq!(search.hits[0].source, ContentSource::CurseForge);
+    assert_eq!(
+        search.hits[0].source_url.as_deref(),
+        Some("https://github.com/example/test-mod")
+    );
+    assert_eq!(
+        search.hits[0].discord_url.as_deref(),
+        Some("https://discord.gg/TestServer")
+    );
 
     let temp = tempfile::tempdir().expect("tempdir");
     let mod_layout = ContentLayout::isolated(

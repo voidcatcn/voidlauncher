@@ -12,6 +12,7 @@
 - 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验（CurseForge 旧文件缺少 SHA-1 时使用官方 MD5）、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
 - Modrinth 内容：搜索模组与整合包，按当前实例的 Minecraft 版本和 Fabric / Forge / NeoForge / Quilt 加载器筛选兼容版本；模组与整合包文件复用统一多线程下载队列，`.mrpack` 安全下载、校验并解压覆盖文件。
 - CurseForge 内容：通过官方 API 搜索模组与整合包，使用用户自己的 API Key；解析整合包 `manifest.json`、批量解析必需文件并下载，安全解压 `overrides`。作者禁止第三方分发的文件会明确报错，不绕过权限。
+- 自动合并：默认同时搜索 Modrinth 与 CurseForge；只有项目名和作者严格匹配，且 GitHub 仓库或 Discord 服务器明确匹配时才去重。重复项优先使用 Modrinth 下载并标记“已合并 CurseForge”，CurseForge 不可用时显式提示。
 - Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java，支持全盘扫描（带进度与取消）及下载 Java 8 / 17 / 21 / 25；下载按 GraalVM → Zulu → OpenJDK（Temurin）顺序显式回退，留空时按版本要求使用 Mojang Runtime 或系统 Java，Java 17 缺失时回退 Java 21。
 - 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector；离线账户支持 PNG 皮肤，并通过启动器管理的本地资源包生效。
 - 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
