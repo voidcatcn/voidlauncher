@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::install::Installer;
 use crate::launch::LaunchService;
 use crate::model::VersionManifest;
+use crate::modrinth::ModrinthService;
 use crate::network::{Endpoints, NetworkService};
 use crate::storage::LauncherSettings;
 
@@ -20,6 +21,7 @@ pub struct LauncherServices {
     credentials: Arc<dyn CredentialStore>,
     network: NetworkService,
     installer: Arc<Installer>,
+    modrinth: Arc<ModrinthService>,
     auth: Arc<AuthService>,
     launch: Arc<LaunchService>,
 }
@@ -33,6 +35,7 @@ impl LauncherServices {
         let platform = PlatformInfo::current();
         let network = NetworkService::new(Endpoints::default(), settings.use_bmclapi)?;
         let options = DownloadOptions::default().with_concurrency(settings.download_concurrency);
+        let modrinth = Arc::new(ModrinthService::new(network.clone(), options.clone()));
         let installer = Arc::new(Installer::new(network.clone(), options));
         let auth = Arc::new(AuthService::new(network.clone(), credentials.clone()));
         let launch = Arc::new(LaunchService::new(platform.clone()));
@@ -42,6 +45,7 @@ impl LauncherServices {
             credentials,
             network,
             installer,
+            modrinth,
             auth,
             launch,
         })
@@ -61,6 +65,9 @@ impl LauncherServices {
     }
     pub fn installer(&self) -> &Arc<Installer> {
         &self.installer
+    }
+    pub fn modrinth(&self) -> &Arc<ModrinthService> {
+        &self.modrinth
     }
     pub fn auth(&self) -> &Arc<AuthService> {
         &self.auth

@@ -20,12 +20,15 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use launcher_core::{
-    AccountKind, AccountRecord, AccountsFile, AuthSession, ContentLayout, CoreError,
-    DownloadControl, DownloadEvent, DownloadProgress, DownloadedJava, GameDirectoryMode,
-    GameStatus, InstallRequest, InstalledVersion, InstanceRecord, InstanceSource, InstancesFile,
-    JavaDownloadEvent, JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService,
-    LauncherServices, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
-    discover_local_versions, save_accounts, save_instances, save_settings, skin, split_arguments,
+    AccountKind, AccountRecord, AccountsFile, AuthSession, ContentInstallOutcome,
+    ContentInstallRequest, ContentKind, ContentLayout, CoreError, DownloadControl, DownloadEvent,
+    DownloadProgress, DownloadedJava, GameDirectoryMode, GameStatus, InstallRequest,
+    InstalledVersion, InstanceRecord, InstanceSource, InstancesFile, JavaDownloadEvent,
+    JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService, LauncherServices,
+    LocalVersion, ModrinthProject, ModrinthSearchResult, RunningGame, ThemePreference,
+    VersionManifest, VersionSummary, discover_local_versions, normalize_modrinth_loader,
+    resolve_instance_minecraft_version, save_accounts, save_instances, save_settings, skin,
+    split_arguments,
 };
 use launcher_platform::{
     AppPaths, ArchKind, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress,
@@ -52,6 +55,7 @@ pub enum Page {
     Home,
     Instances,
     Versions,
+    Content,
     Accounts,
     Settings,
 }
@@ -62,6 +66,7 @@ impl Page {
             Self::Home => "主页",
             Self::Instances => "实例",
             Self::Versions => "版本安装",
+            Self::Content => "模组与整合包",
             Self::Accounts => "账户",
             Self::Settings => "设置",
         }
@@ -86,6 +91,7 @@ struct FormInputs {
     instance_name: Entity<InputState>,
     version_id: Entity<InputState>,
     version_search: Entity<InputState>,
+    content_search: Entity<InputState>,
     minecraft_root: Entity<InputState>,
     java_path: Entity<InputState>,
     memory: Entity<InputState>,
@@ -164,6 +170,7 @@ struct DownloadUi {
     cancelling: bool,
     control: Option<DownloadControl>,
     progress: DownloadProgress,
+    task_label: String,
     recent: Vec<String>,
     last_progress_notify: Option<Instant>,
 }
@@ -185,6 +192,15 @@ enum UiEvent {
     InstallFinished {
         instance_id: String,
         result: std::result::Result<InstalledVersion, TaskError>,
+    },
+    ContentSearchFinished {
+        request_id: u64,
+        kind: ContentKind,
+        result: std::result::Result<ModrinthSearchResult, TaskError>,
+    },
+    ContentInstallFinished {
+        project_id: String,
+        result: std::result::Result<ContentInstallOutcome, TaskError>,
     },
     AuthSucceeded {
         record: AccountRecord,
@@ -238,6 +254,13 @@ pub struct LauncherApp {
     versions_loaded: bool,
     versions_loading: bool,
     show_snapshots: bool,
+    content_kind: ContentKind,
+    content_results: Vec<ModrinthProject>,
+    content_total_hits: usize,
+    content_loaded: bool,
+    content_loading: bool,
+    content_search_request: u64,
+    content_install_project: Option<String>,
     instance_isolated: bool,
     selected_instance_id: Option<String>,
     running: HashMap<String, RunningView>,
@@ -261,6 +284,7 @@ pub struct LauncherApp {
     event_tx: mpsc::UnboundedSender<UiEvent>,
     _event_task: Task<()>,
     _version_search_subscription: Subscription,
+    _content_search_subscription: Subscription,
     _minecraft_root_subscription: Subscription,
     _java_path_subscription: Subscription,
     _app_lock: Option<InstanceLock>,
@@ -292,8 +316,12 @@ impl LauncherApp {
         });
 
         let current_root = settings.effective_minecraft_root(&paths);
+        let needs_local_metadata_refresh = instances.instances.iter().any(|instance| {
+            instance.source == InstanceSource::Local && instance.minecraft_version.is_none()
+        });
         if settings.onboarding_completed
-            && settings.last_local_scan_root.as_deref() != Some(current_root.as_path())
+            && (settings.last_local_scan_root.as_deref() != Some(current_root.as_path())
+                || needs_local_metadata_refresh)
         {
             let (total, added) =
                 merge_discovered_instances(&mut instances, &current_root, &settings);
@@ -312,6 +340,16 @@ impl LauncherApp {
         let version_search = text_input(window, cx, "搜索版本 ID，例如 1.21.4", "");
         let version_search_subscription = cx.subscribe_in(
             &version_search,
+            window,
+            |_this, _, event: &InputEvent, _: &mut Window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let content_search = text_input(window, cx, "搜索 Modrinth 模组或整合包", "");
+        let content_search_subscription = cx.subscribe_in(
+            &content_search,
             window,
             |_this, _, event: &InputEvent, _: &mut Window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -358,6 +396,7 @@ impl LauncherApp {
             instance_name: text_input(window, cx, "例如：原版生存", ""),
             version_id: text_input(window, cx, "例如：1.21.4 或快照 ID", ""),
             version_search,
+            content_search,
             minecraft_root,
             java_path,
             memory: text_input(
@@ -421,6 +460,13 @@ impl LauncherApp {
             versions_loaded: false,
             versions_loading: false,
             show_snapshots: false,
+            content_kind: ContentKind::Mod,
+            content_results: Vec::new(),
+            content_total_hits: 0,
+            content_loaded: false,
+            content_loading: false,
+            content_search_request: 0,
+            content_install_project: None,
             instance_isolated: true,
             selected_instance_id,
             running: HashMap::new(),
@@ -444,6 +490,7 @@ impl LauncherApp {
             event_tx,
             _event_task: event_task,
             _version_search_subscription: version_search_subscription,
+            _content_search_subscription: content_search_subscription,
             _minecraft_root_subscription: minecraft_root_subscription,
             _java_path_subscription: java_path_subscription,
             _app_lock: app_lock,
@@ -510,6 +557,74 @@ impl LauncherApp {
                     }
                     Err(TaskError::Message(error)) => {
                         self.set_notice(NoticeKind::Error, format!("安装失败：{error}"))
+                    }
+                }
+            }
+            UiEvent::ContentSearchFinished {
+                request_id,
+                kind,
+                result,
+            } => {
+                if request_id == self.content_search_request && kind == self.content_kind {
+                    self.content_loading = false;
+                    match result {
+                        Ok(search) => {
+                            self.content_results = search.hits;
+                            self.content_total_hits = search.total_hits;
+                            self.content_loaded = true;
+                            let count = self.content_results.len();
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!(
+                                    "Modrinth {}搜索完成：找到 {} 项，显示前 {count} 项",
+                                    kind.label(),
+                                    search.total_hits
+                                ),
+                            );
+                        }
+                        Err(TaskError::Cancelled) => {
+                            self.set_notice(NoticeKind::Info, "Modrinth 搜索已取消");
+                        }
+                        Err(TaskError::Message(error)) => {
+                            self.content_loaded = false;
+                            self.set_notice(
+                                NoticeKind::Error,
+                                format!("Modrinth 搜索失败：{error}"),
+                            );
+                        }
+                    }
+                }
+            }
+            UiEvent::ContentInstallFinished { project_id, result } => {
+                self.download.active = false;
+                self.download.paused = false;
+                self.download.cancelling = false;
+                self.download.control = None;
+                self.download.last_progress_notify = None;
+                if self.content_install_project.as_deref() == Some(project_id.as_str()) {
+                    self.content_install_project = None;
+                }
+                match result {
+                    Ok(outcome) => {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "{} {} 安装完成：下载 {} 个文件，解压 {} 个覆盖文件",
+                                outcome.project_title,
+                                outcome.version_name,
+                                outcome.downloaded_files,
+                                outcome.extracted_overrides
+                            ),
+                        );
+                    }
+                    Err(TaskError::Cancelled) => {
+                        self.set_notice(
+                            NoticeKind::Info,
+                            "内容下载已取消，已保留临时分片以便下次续传",
+                        );
+                    }
+                    Err(TaskError::Message(error)) => {
+                        self.set_notice(NoticeKind::Error, format!("内容安装失败：{error}"));
                     }
                 }
             }
@@ -994,6 +1109,184 @@ impl LauncherApp {
         cx.notify();
     }
 
+    fn selected_content_target(&self) -> Option<(InstanceRecord, String, String)> {
+        let record = self
+            .selected_instance_id
+            .as_deref()
+            .and_then(|id| self.instances.get(id))
+            .cloned()?;
+        let loader = normalize_modrinth_loader(record.loader.as_deref()?)?;
+        let layout = ContentLayout::isolated(record.content_root.clone(), record.game_dir.clone());
+        let minecraft_version = record
+            .minecraft_version
+            .clone()
+            .or_else(|| resolve_instance_minecraft_version(&layout, &record.version_id))?;
+        Some((record, minecraft_version, loader.to_owned()))
+    }
+
+    fn invalidate_content_search(&mut self) {
+        self.content_search_request = self.content_search_request.wrapping_add(1);
+        self.content_results.clear();
+        self.content_total_hits = 0;
+        self.content_loaded = false;
+        self.content_loading = false;
+    }
+
+    fn search_content(&mut self, cx: &mut Context<Self>) {
+        if self.content_loading {
+            return;
+        }
+        let query = input_value(&self.inputs.content_search, cx);
+        let kind = self.content_kind;
+        let target = self.selected_content_target();
+        let minecraft_version = target.as_ref().map(|(_, version, _)| version.clone());
+        let loader = target.as_ref().map(|(_, _, loader)| loader.clone());
+        self.content_search_request = self.content_search_request.wrapping_add(1);
+        let request_id = self.content_search_request;
+        self.content_loading = true;
+        self.content_loaded = false;
+        self.content_results.clear();
+        self.content_total_hits = 0;
+        self.set_notice(
+            NoticeKind::Info,
+            format!("正在搜索 Modrinth {}…", kind.label()),
+        );
+        let services = self.services.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = services
+                .modrinth()
+                .search(
+                    &query,
+                    kind,
+                    minecraft_version.as_deref(),
+                    loader.as_deref(),
+                )
+                .await
+                .map_err(|error| TaskError::Message(error.to_string()));
+            let _ = tx.send(UiEvent::ContentSearchFinished {
+                request_id,
+                kind,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn set_content_kind(&mut self, kind: ContentKind, cx: &mut Context<Self>) {
+        if self.content_kind == kind {
+            return;
+        }
+        self.content_kind = kind;
+        self.content_results.clear();
+        self.content_total_hits = 0;
+        self.content_loaded = false;
+        self.content_search_request = self.content_search_request.wrapping_add(1);
+        self.search_content(cx);
+    }
+
+    fn install_content_project(&mut self, project: ModrinthProject, cx: &mut Context<Self>) {
+        if self.download.active {
+            self.set_notice(
+                NoticeKind::Error,
+                "已有下载任务正在进行，请先等待、暂停或取消",
+            );
+            cx.notify();
+            return;
+        }
+        let Some((record, minecraft_version, loader)) = self.selected_content_target() else {
+            let message = match self
+                .selected_instance_id
+                .as_deref()
+                .and_then(|id| self.instances.get(id))
+            {
+                None => "请先选择一个实例",
+                Some(instance)
+                    if normalize_modrinth_loader(
+                        instance.loader.as_deref().unwrap_or_default(),
+                    )
+                    .is_none() =>
+                {
+                    "当前实例没有 Fabric、Forge、NeoForge 或 Quilt 加载器，请先切换到带加载器的实例"
+                }
+                Some(_) => "无法识别当前实例的 Minecraft 版本，请在实例页重新扫描本机实例",
+            };
+            self.set_notice(NoticeKind::Error, message);
+            cx.notify();
+            return;
+        };
+        if self
+            .running
+            .get(&record.id)
+            .is_some_and(|view| view.status == GameStatus::Running)
+        {
+            self.set_notice(
+                NoticeKind::Error,
+                "当前实例正在运行，请先退出游戏再安装内容",
+            );
+            cx.notify();
+            return;
+        }
+
+        let project_id = project.id.clone();
+        let project_title = project.title.clone();
+        let kind = self.content_kind;
+        let control = DownloadControl::new();
+        self.content_install_project = Some(project_id.clone());
+        self.download = DownloadUi {
+            active: true,
+            paused: false,
+            cancelling: false,
+            control: Some(control.clone()),
+            progress: DownloadProgress::default(),
+            task_label: format!("{} {}", project_title, kind.label()),
+            recent: Vec::new(),
+            last_progress_notify: None,
+        };
+        self.set_notice(
+            NoticeKind::Info,
+            format!("正在准备将 {} 安装到实例 {}…", project_title, record.name),
+        );
+        let services = self.services.clone();
+        let tx = self.event_tx.clone();
+        let request = ContentInstallRequest {
+            project_id: project_id.clone(),
+            project_title,
+            layout: ContentLayout::isolated(record.content_root, record.game_dir),
+            minecraft_version,
+            loader,
+        };
+        self.runtime.spawn(async move {
+            let (download_tx, mut download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+            let forward_tx = tx.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = download_rx.recv().await {
+                    let _ = forward_tx.send(UiEvent::Download(event));
+                }
+            });
+            let service = services.modrinth().clone();
+            let result = match kind {
+                ContentKind::Mod => {
+                    service
+                        .install_mod(request, control, Some(download_tx))
+                        .await
+                }
+                ContentKind::Modpack => {
+                    service
+                        .install_modpack(request, control, Some(download_tx))
+                        .await
+                }
+            }
+            .map_err(|error| match error {
+                CoreError::Cancelled => TaskError::Cancelled,
+                other => TaskError::Message(other.to_string()),
+            });
+            forward.abort();
+            let _ = tx.send(UiEvent::ContentInstallFinished { project_id, result });
+        });
+        cx.notify();
+    }
+
     fn create_and_install(&mut self, cx: &mut Context<Self>) {
         let version_id = input_value(&self.inputs.version_id, cx);
         if version_id.is_empty() {
@@ -1033,10 +1326,12 @@ impl LauncherApp {
             (GameDirectoryMode::Shared, game_base.clone(), game_base)
         };
         let jvm_args = split_arguments(&input_value(&self.inputs.jvm_args, cx));
+        let minecraft_version = Some(version_id.clone());
         let record = InstanceRecord {
             id,
             name,
             version_id,
+            minecraft_version,
             mode,
             game_dir,
             content_root,
@@ -1062,7 +1357,7 @@ impl LauncherApp {
         self.start_install(record, cx);
     }
 
-    fn start_install(&mut self, record: InstanceRecord, cx: &mut Context<Self>) {
+    fn start_install(&mut self, mut record: InstanceRecord, cx: &mut Context<Self>) {
         if self.download.active {
             self.set_notice(
                 NoticeKind::Error,
@@ -1071,6 +1366,12 @@ impl LauncherApp {
             cx.notify();
             return;
         }
+        if record.minecraft_version.is_none() {
+            let layout =
+                ContentLayout::isolated(record.content_root.clone(), record.game_dir.clone());
+            record.minecraft_version =
+                resolve_instance_minecraft_version(&layout, &record.version_id);
+        }
         self.instances.upsert(record.clone());
         if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
             self.set_notice(NoticeKind::Error, format!("实例保存失败：{error}"));
@@ -1078,6 +1379,7 @@ impl LauncherApp {
             return;
         }
         self.selected_instance_id = Some(record.id.clone());
+        self.invalidate_content_search();
         let control = DownloadControl::new();
         self.download = DownloadUi {
             active: true,
@@ -1085,6 +1387,7 @@ impl LauncherApp {
             cancelling: false,
             control: Some(control.clone()),
             progress: DownloadProgress::default(),
+            task_label: format!("Minecraft {}", record.version_id),
             recent: Vec::new(),
             last_progress_notify: None,
         };
@@ -1505,7 +1808,10 @@ impl LauncherApp {
         cx.notify();
     }
     fn select_instance(&mut self, instance_id: &str, cx: &mut Context<Self>) {
-        if self.instances.get(instance_id).is_some() {
+        if self.instances.get(instance_id).is_some()
+            && self.selected_instance_id.as_deref() != Some(instance_id)
+        {
+            self.invalidate_content_search();
             self.selected_instance_id = Some(instance_id.to_owned());
         }
         cx.notify();
@@ -1555,6 +1861,7 @@ impl LauncherApp {
             if self.selected_instance_id.as_deref() == Some(instance_id) {
                 self.selected_instance_id =
                     self.instances.instances.first().map(|item| item.id.clone());
+                self.invalidate_content_search();
             }
             let _ = save_instances(self.paths.instances_file(), &self.instances);
             self.set_notice(NoticeKind::Info, "已移除实例记录，磁盘文件保持不变");
@@ -1635,6 +1942,7 @@ impl LauncherApp {
         match LauncherServices::new(self.paths.clone(), self.credentials.clone(), &self.settings) {
             Ok(services) => {
                 self.services = services;
+                self.invalidate_content_search();
                 if needs_local_scan {
                     self.set_notice(
                         NoticeKind::Success,
@@ -1720,6 +2028,7 @@ impl LauncherApp {
                 .first()
                 .map(|instance| instance.id.clone());
         }
+        self.invalidate_content_search();
         self.set_notice(
             NoticeKind::Success,
             format!("已识别 {total} 个本机实例，其中新增 {added} 个"),
@@ -2102,6 +2411,9 @@ impl LauncherApp {
                     this.page = page;
                     this.notice = None;
                     this.pending_account_removal = None;
+                    if page == Page::Content && !this.content_loaded && !this.content_loading {
+                        this.search_content(cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -2148,6 +2460,13 @@ impl LauncherApp {
                     item("主页", IconName::LayoutDashboard, Page::Home, self.page, cx),
                     item("实例", IconName::Folder, Page::Instances, self.page, cx),
                     item("版本安装", IconName::Inbox, Page::Versions, self.page, cx),
+                    item(
+                        "模组与整合包",
+                        IconName::Globe,
+                        Page::Content,
+                        self.page,
+                        cx,
+                    ),
                     item("账户", IconName::CircleUser, Page::Accounts, self.page, cx),
                     item("设置", IconName::Settings, Page::Settings, self.page, cx),
                 ])),
@@ -2301,14 +2620,23 @@ impl LauncherApp {
         };
         let percentage = fraction * 100.0;
         let has_progress = progress.total_files > 0;
+        let task_label = self.download.task_label.as_str();
         let title = if self.download.cancelling {
-            "正在取消下载任务…"
+            "正在取消下载任务…".to_owned()
         } else if self.download.paused {
-            "下载任务（已暂停）"
+            "下载任务（已暂停）".to_owned()
         } else if !has_progress {
-            "准备安装…"
+            if task_label.is_empty() {
+                "准备安装…".to_owned()
+            } else {
+                format!("准备安装 {task_label}…")
+            }
         } else {
-            "下载任务"
+            if task_label.is_empty() {
+                "下载任务".to_owned()
+            } else {
+                format!("正在下载 {task_label}")
+            }
         };
         let subtitle = if has_progress {
             format!(
@@ -2324,6 +2652,8 @@ impl LauncherApp {
             "正在终止元数据与准备工作…".into()
         } else if self.download.paused {
             "准备阶段已暂停，点击继续后恢复。".into()
+        } else if !task_label.is_empty() {
+            format!("正在解析 {task_label} 的文件清单与校验信息…")
         } else {
             "正在解析版本、Java Runtime 与下载清单…".into()
         };
@@ -2420,6 +2750,7 @@ impl LauncherApp {
             Page::Home => self.render_home(cx),
             Page::Instances => self.render_instances(cx),
             Page::Versions => self.render_versions(cx),
+            Page::Content => self.render_content(cx),
             Page::Accounts => self.render_accounts(cx),
             Page::Settings => self.render_settings(cx),
         };
@@ -3265,6 +3596,347 @@ impl LauncherApp {
 }
 
 impl LauncherApp {
+    fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let border = cx.theme().border;
+        let target = self.selected_content_target();
+        let selected_instance = self
+            .selected_instance_id
+            .as_deref()
+            .and_then(|id| self.instances.get(id));
+
+        let kind_index = match self.content_kind {
+            ContentKind::Mod => 0usize,
+            ContentKind::Modpack => 1usize,
+        };
+        let kind_choices = RadioGroup::horizontal("content-kind")
+            .gap_4()
+            .selected_index(Some(kind_index))
+            .disabled(self.content_loading)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.set_content_kind(
+                    if *index == 0 {
+                        ContentKind::Mod
+                    } else {
+                        ContentKind::Modpack
+                    },
+                    cx,
+                );
+            }))
+            .children([
+                Radio::new("content-kind-mod").label("模组"),
+                Radio::new("content-kind-modpack").label("整合包"),
+            ]);
+
+        let search_summary = if self.content_loading {
+            format!("正在从 Modrinth 获取{}…", self.content_kind.label())
+        } else if self.content_loaded {
+            format!(
+                "Modrinth 返回 {} 项，当前显示前 {} 项",
+                self.content_total_hits,
+                self.content_results.len()
+            )
+        } else {
+            "从 Modrinth 搜索并按当前实例的 Minecraft 版本与加载器筛选".into()
+        };
+        let search_card = Self::card(cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().text_lg().font_bold().child("Modrinth 内容"))
+                            .child(div().text_sm().text_color(muted_fg).child(search_summary)),
+                    )
+                    .child(kind_choices),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .items_end()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .w(px(360.))
+                            .gap_2()
+                            .child(div().text_xs().child("搜索内容"))
+                            .child(
+                                Input::new(&self.inputs.content_search)
+                                    .aria_label("搜索 Modrinth")
+                                    .cleanable(true)
+                                    .disabled(self.content_loading),
+                            ),
+                    )
+                    .child(
+                        Button::new("content-search")
+                            .toolbar_action()
+                            .primary()
+                            .label("搜索")
+                            .disabled(self.content_loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.search_content(cx))),
+                    ),
+            );
+
+        let (target_detail, target_badge, badge_color) = match target.as_ref() {
+            Some((record, minecraft_version, loader)) => (
+                format!(
+                    "{} · Minecraft {} · {}",
+                    record.name,
+                    minecraft_version,
+                    loader_label(loader)
+                ),
+                "可安装",
+                success,
+            ),
+            None => match selected_instance {
+                None => ("尚未选择实例".to_owned(), "未选择", muted_fg),
+                Some(instance)
+                    if normalize_modrinth_loader(
+                        instance.loader.as_deref().unwrap_or_default(),
+                    )
+                    .is_none() =>
+                {
+                    (
+                        format!("{} · 当前实例没有受支持的加载器", instance.name),
+                        "需要加载器",
+                        warning,
+                    )
+                }
+                Some(instance) => (
+                    format!("{} · 无法识别 Minecraft 版本", instance.name),
+                    "版本未知",
+                    warning,
+                ),
+            },
+        };
+        let target_card = Self::card(cx).child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(div().text_lg().font_bold().child("安装目标"))
+                                .child(status_badge(target_badge, badge_color)),
+                        )
+                        .child(div().text_sm().text_color(muted_fg).child(target_detail))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("内容只会写入当前实例的游戏目录；实例运行时不会写入。"),
+                        ),
+                )
+                .child(
+                    Button::new("content-browse-instances")
+                        .compact_action()
+                        .secondary()
+                        .label("浏览实例")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = Page::Instances;
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+
+        let mut page = v_flex()
+            .id("content-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_5()
+            .child(reveal("content-search-card", 0, search_card))
+            .child(reveal("content-target-card", 30, target_card));
+        if let Some(download_card) = self.render_download_card(cx) {
+            page = page.child(download_card);
+        }
+
+        if self.content_loading {
+            page = page.child(reveal(
+                "content-loading",
+                50,
+                Self::card(cx).child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().font_bold().child("正在搜索 Modrinth"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("搜索请求在后台执行，不阻塞界面。"),
+                        ),
+                ),
+            ));
+        } else if !self.content_loaded {
+            page = page.child(reveal(
+                "content-empty",
+                50,
+                Self::card(cx).child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().font_bold().child("还没有搜索结果"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("填写关键词后点击“搜索”，也可以直接搜索热门内容。"),
+                        ),
+                ),
+            ));
+        } else if self.content_results.is_empty() {
+            page = page.child(reveal(
+                "content-no-results",
+                50,
+                Self::card(cx).child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().font_bold().child("没有找到可安装的内容"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("尝试更换关键词，或检查当前实例的版本与加载器。"),
+                        ),
+                ),
+            ));
+        } else {
+            let can_install = target.is_some() && !self.download.active;
+            let target_version = target.as_ref().map(|(_, version, _)| version.clone());
+            let cards = self
+                .content_results
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, project)| {
+                    let installing =
+                        self.content_install_project.as_deref() == Some(project.id.as_str());
+                    let compatible = target_version.as_ref().is_some_and(|version| {
+                        project
+                            .versions
+                            .iter()
+                            .any(|candidate| candidate == version)
+                    });
+                    let avatar = first_visible_char(&project.title);
+                    let description = if project.description.trim().is_empty() {
+                        "没有提供简介".to_owned()
+                    } else {
+                        truncate_chars(project.description.trim(), 140)
+                    };
+                    let author = if project.author.trim().is_empty() {
+                        "Modrinth".to_owned()
+                    } else {
+                        project.author.clone()
+                    };
+                    let category_badges = project
+                        .categories
+                        .iter()
+                        .take(4)
+                        .map(|category| status_badge(category_label(category), muted_fg))
+                        .collect::<Vec<_>>();
+                    let project_id = project.id.clone();
+                    let install_project = project.clone();
+                    let card = Self::card(cx).child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .size(px(48.))
+                                    .flex_shrink_0()
+                                    .rounded(px(12.))
+                                    .bg(muted)
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_lg()
+                                    .font_bold()
+                                    .child(avatar),
+                            )
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .gap_3()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_bold()
+                                                    .child(project.title.clone()),
+                                            )
+                                            .when(installing, |row| {
+                                                row.child(status_badge("安装中", primary))
+                                            })
+                                            .when(!installing && compatible, |row| {
+                                                row.child(status_badge("适配当前实例", success))
+                                            }),
+                                    )
+                                    .child(div().text_sm().text_color(muted_fg).child(description))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .children(category_badges),
+                                    )
+                                    .child(div().text_xs().text_color(muted_fg).child(format!(
+                                        "{author} · {} 次下载",
+                                        format_download_count(project.downloads)
+                                    ))),
+                            )
+                            .child(
+                                Button::new(format!("content-install-{project_id}"))
+                                    .toolbar_action()
+                                    .primary()
+                                    .label("安装")
+                                    .disabled(!can_install || installing)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.install_content_project(install_project.clone(), cx)
+                                    })),
+                            ),
+                    );
+                    reveal(
+                        format!("content-result-{}", project.id),
+                        (index as u64 * 18).min(108),
+                        card,
+                    )
+                })
+                .collect::<Vec<_>>();
+            page = page.child(v_flex().w_full().gap_4().children(cards));
+        }
+
+        page.into_any_element()
+    }
+
     fn render_accounts(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted;
@@ -4501,6 +5173,65 @@ fn info_row(label: &'static str, value: String, border: Hsla, background: Hsla) 
         .into_any_element()
 }
 
+fn loader_label(loader: &str) -> String {
+    match normalize_modrinth_loader(loader) {
+        Some("fabric") => "Fabric".into(),
+        Some("forge") => "Forge".into(),
+        Some("neoforge") => "NeoForge".into(),
+        Some("quilt") => "Quilt".into(),
+        _ => loader.to_owned(),
+    }
+}
+
+fn category_label(category: &str) -> String {
+    match category.to_ascii_lowercase().as_str() {
+        "fabric" => "Fabric".into(),
+        "forge" => "Forge".into(),
+        "neoforge" => "NeoForge".into(),
+        "quilt" => "Quilt".into(),
+        "optimization" => "优化".into(),
+        "utility" => "实用".into(),
+        "library" => "前置库".into(),
+        "adventure" => "冒险".into(),
+        "decoration" => "装饰".into(),
+        "worldgen" => "世界生成".into(),
+        "technology" => "科技".into(),
+        "magic" => "魔法".into(),
+        "multiplayer" => "多人".into(),
+        "management" => "管理".into(),
+        "equipment" => "装备".into(),
+        "mobs" => "生物".into(),
+        "minigame" => "小游戏".into(),
+        "food" => "食物".into(),
+        "game-mechanics" => "机制".into(),
+        "transportation" => "交通".into(),
+        "storage" => "存储".into(),
+        "lightweight" => "轻量".into(),
+        _ => category.to_owned(),
+    }
+}
+
+fn first_visible_char(value: &str) -> String {
+    value
+        .chars()
+        .find(|character| !character.is_whitespace())
+        .map(|character| character.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".into())
+}
+
+fn format_download_count(value: u64) -> String {
+    const TEN_THOUSAND: f64 = 10_000.0;
+    const HUNDRED_MILLION: f64 = 100_000_000.0;
+    let numeric = value as f64;
+    if numeric >= HUNDRED_MILLION {
+        format!("{:.2} 亿", numeric / HUNDRED_MILLION)
+    } else if numeric >= TEN_THOUSAND {
+        format!("{:.1} 万", numeric / TEN_THOUSAND)
+    } else {
+        value.to_string()
+    }
+}
+
 fn account_kind_label(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Microsoft => "Microsoft 正版",
@@ -4561,6 +5292,7 @@ fn merge_discovered_instances(
         let LocalVersion {
             record_id,
             version_id,
+            minecraft_version,
             directory,
             loader,
             isolated,
@@ -4584,6 +5316,7 @@ fn merge_discovered_instances(
             .find(|instance| instance.id == record_id)
         {
             existing.version_id = version_id;
+            existing.minecraft_version = minecraft_version;
             existing.mode = mode;
             existing.game_dir = game_dir;
             existing.content_root = root.to_path_buf();
@@ -4597,6 +5330,7 @@ fn merge_discovered_instances(
             id: record_id,
             name: version_id.clone(),
             version_id,
+            minecraft_version,
             mode,
             game_dir,
             content_root: root.to_path_buf(),

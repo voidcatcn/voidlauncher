@@ -267,6 +267,8 @@ pub enum DownloadCategory {
     Logging,
     AssetIndex,
     Asset,
+    Mod,
+    Modpack,
     AuthlibInjector,
     Other,
 }
@@ -281,6 +283,8 @@ impl DownloadCategory {
             Self::Runtime => 30,
             Self::AuthlibInjector => 35,
             Self::Asset => 40,
+            Self::Mod => 45,
+            Self::Modpack => 46,
             Self::Other => 50,
         }
     }
@@ -291,12 +295,13 @@ impl DownloadCategory {
 pub enum Checksum {
     Sha1(String),
     Sha256(String),
+    Sha512(String),
 }
 
 impl Checksum {
     pub fn expected_hex(&self) -> &str {
         match self {
-            Self::Sha1(value) | Self::Sha256(value) => value,
+            Self::Sha1(value) | Self::Sha256(value) | Self::Sha512(value) => value,
         }
     }
 
@@ -304,6 +309,15 @@ impl Checksum {
         match self {
             Self::Sha1(_) => "sha1",
             Self::Sha256(_) => "sha256",
+            Self::Sha512(_) => "sha512",
+        }
+    }
+
+    pub fn hex_length(&self) -> usize {
+        match self {
+            Self::Sha1(_) => 40,
+            Self::Sha256(_) => 64,
+            Self::Sha512(_) => 128,
         }
     }
 }

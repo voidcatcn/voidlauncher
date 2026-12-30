@@ -44,7 +44,9 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 
 - 支持正式版与快照版的原版安装与启动。
 - 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
-- 支持 SHA-1 强制校验、`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退。
+- 支持 SHA-1 / SHA-256 / SHA-512 强制校验、`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退。
+- 支持 Modrinth 模组与整合包搜索、兼容版本筛选和安装：模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，复用统一多线程下载队列、哈希校验、暂停、继续与取消。
+- 内容安装只作用于当前选中的 Fabric / Forge / NeoForge / Quilt 实例，安装前校验 Minecraft 版本与加载器依赖；实例运行或独占锁被占用时拒绝写入，不触碰其他实例或未选中的游戏目录。
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现、用户手动指定 Java、全盘扫描 Java，以及按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载并安装 JDK。
 - 令牌写入系统凭据库；凭据库不可用时只保留当前会话，不写明文。
 - 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
@@ -55,9 +57,9 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 
 首版明确边界：
 
-- Forge、NeoForge、Fabric、Quilt 等加载器的下载安装与整合包管理不在首版范围内；首版会识别并尝试按本机现有元数据启动这些已有实例，缺少运行文件时明确报错。
+- Forge、NeoForge、Fabric、Quilt 等加载器本体的下载安装不在当前范围内；启动器会识别并按本机现有元数据启动这些已有实例，再向其中安装兼容的 Modrinth 模组或整合包，缺少运行文件时明确报错。
 - `old_beta` 与 `old_alpha` 旧版本不在首版范围内。
-- 首版不包含启动器自更新、新闻流、遥测、模组管理或整合包管理。
+- 首版不包含启动器自更新、新闻流与遥测，也不提供 CurseForge 等非 Modrinth 内容源。
 - 不提供动态插件 ABI；扩展点保持为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
 - 非 HTTPS 地址只允许本机回环开发用途。
 - 真实正版账户端到端启动仍依赖部署者配置 Azure Client ID 和用户提供真实账户。
@@ -88,12 +90,13 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - `crates/launcher-platform`：跨平台目录、凭据库、锁、进程树、Java 探测和系统信息边界。
 - `crates/launcher-app`：GPUI + gpui-kit 桌面界面与线程间事件桥。
 - 自动化测试与本地 Mock HTTP 夹具覆盖下载分片、Range 降级、续传、重试、暂停取消、校验失败、Microsoft 刷新链、Yggdrasil、安装计划、Java Runtime、natives 与启动参数。
+- `crates/launcher-core/tests/modrinth_install.rs` 覆盖 `.mrpack` 索引、SHA-512 校验、文件下载、实例锁与 `client-overrides` 优先级；`live_modrinth.rs` 提供手工执行的真实 Modrinth 搜索与模组下载冒烟。
 - `crates/launcher-core/tests/live_metadata.rs` 是手工执行的官方元数据联网冒烟测试。
 - 当前没有用户研究、客户案例、公开基准、外部评测或品牌素材；这些内容不得在后续工作中编造。
 
 ## Product Principles
 
-1. 可靠性先于功能数量：先保证下载、校验、安装和启动闭环正确，再扩展加载器或模组能力。
+1. 可靠性先于功能数量：先保证下载、校验、安装和启动闭环正确，再扩展加载器能力。
 2. 透明与可验证：用户应能理解当前状态，失败信息应说明问题与恢复方式，内容必须经过可信校验。
 3. 用户保留控制权：目录模式、账户类型、Java 路径、内存与 JVM 参数由用户明确选择。
 4. 本地优先与凭据安全：默认不收集遥测，敏感令牌只进入系统凭据库或会话内存。

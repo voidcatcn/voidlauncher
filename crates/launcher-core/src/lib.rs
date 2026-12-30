@@ -7,6 +7,7 @@ pub mod install;
 pub mod java_runtime;
 pub mod launch;
 pub mod model;
+pub mod modrinth;
 pub mod network;
 pub mod rules;
 pub mod services;
@@ -28,6 +29,11 @@ pub use launch::{
     split_arguments,
 };
 pub use model::*;
+pub use modrinth::{
+    ContentInstallOutcome, ContentInstallRequest, ContentKind, InstalledModRecord,
+    InstalledModpackRecord, ModrinthProject, ModrinthSearchResult, ModrinthService,
+    normalize_modrinth_loader, resolve_instance_minecraft_version,
+};
 pub use network::{Endpoints, NetworkService};
 pub use services::LauncherServices;
 pub use storage::{

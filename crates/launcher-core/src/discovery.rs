@@ -33,6 +33,7 @@ impl LocalLoader {
 pub struct LocalVersion {
     pub record_id: String,
     pub version_id: String,
+    pub minecraft_version: Option<String>,
     pub directory: PathBuf,
     pub metadata_path: PathBuf,
     pub loader: LocalLoader,
@@ -82,6 +83,8 @@ pub fn discover_local_versions(root: &Path) -> Vec<LocalVersion> {
 
         let metadata_valid = serde_json::from_value::<VersionMetadata>(value.clone()).is_ok();
         let loader = detect_loader(&value);
+        let minecraft_version =
+            resolve_minecraft_version_from_value(&versions_dir, &version_id, &value, 0);
         let isolated = has_isolated_game_data(&directory);
         let has_client_jar = directory.join(format!("{version_id}.jar")).is_file();
         let inherits_from = value
@@ -93,6 +96,7 @@ pub fn discover_local_versions(root: &Path) -> Vec<LocalVersion> {
         versions.push(LocalVersion {
             record_id: stable_record_id(&directory),
             version_id,
+            minecraft_version,
             directory,
             metadata_path,
             loader,
@@ -110,6 +114,82 @@ pub fn discover_local_versions(root: &Path) -> Vec<LocalVersion> {
             .then_with(|| left.version_id.cmp(&right.version_id))
     });
     versions
+}
+
+pub fn resolve_minecraft_version(versions_dir: &Path, version_id: &str) -> Option<String> {
+    let path = versions_dir
+        .join(version_id)
+        .join(format!("{version_id}.json"));
+    let bytes = fs::read(path).ok()?;
+    let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+    resolve_minecraft_version_from_value(versions_dir, version_id, &value, 0)
+}
+
+fn resolve_minecraft_version_from_value(
+    versions_dir: &Path,
+    version_id: &str,
+    value: &Value,
+    depth: u8,
+) -> Option<String> {
+    if depth >= 8 {
+        return None;
+    }
+    if let Some(parent) = value
+        .get("inheritsFrom")
+        .and_then(Value::as_str)
+        .filter(|parent| !parent.is_empty() && *parent != version_id)
+    {
+        let parent_path = versions_dir.join(parent).join(format!("{parent}.json"));
+        if let Ok(bytes) = fs::read(parent_path)
+            && let Ok(parent_value) = serde_json::from_slice::<Value>(&bytes)
+        {
+            return resolve_minecraft_version_from_value(
+                versions_dir,
+                parent,
+                &parent_value,
+                depth + 1,
+            )
+            .or_else(|| Some(parent.to_owned()));
+        }
+        return Some(parent.to_owned());
+    }
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(version_id);
+    looks_like_minecraft_version(id).then(|| id.to_owned())
+}
+
+fn looks_like_minecraft_version(value: &str) -> bool {
+    let mut saw_digit = false;
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            continue;
+        }
+        if matches!(
+            ch,
+            '.' | '-'
+                | 'w'
+                | 'W'
+                | 'a'
+                | 'A'
+                | 'b'
+                | 'B'
+                | 'c'
+                | 'C'
+                | 'r'
+                | 'R'
+                | 'p'
+                | 'P'
+                | 'e'
+                | 'E'
+        ) {
+            continue;
+        }
+        return false;
+    }
+    saw_digit && (value.contains('.') || value.contains('w') || value.contains('W'))
 }
 
 fn stable_record_id(version_directory: &Path) -> String {

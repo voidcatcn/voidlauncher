@@ -203,6 +203,8 @@ pub struct InstanceRecord {
     pub id: String,
     pub name: String,
     pub version_id: String,
+    #[serde(default)]
+    pub minecraft_version: Option<String>,
     pub mode: GameDirectoryMode,
     pub game_dir: PathBuf,
     pub content_root: PathBuf,

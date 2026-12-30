@@ -8,7 +8,8 @@ use url::Url;
 use crate::error::{CoreError, Result};
 use crate::model::Checksum;
 
-pub const DEFAULT_USER_AGENT: &str = "VoidLauncher/0.1.0 (+https://voidlauncher.invalid)";
+pub const DEFAULT_USER_AGENT: &str =
+    "VoidLauncher/0.1.0 (+https://github.com/voidcatcn/voidlauncher)";
 
 #[derive(Debug, Clone)]
 pub struct Endpoints {
@@ -25,6 +26,7 @@ pub struct Endpoints {
     pub xbox_xsts_url: String,
     pub minecraft_login_url: String,
     pub minecraft_profile_url: String,
+    pub modrinth_api_base: String,
 }
 
 impl Default for Endpoints {
@@ -52,6 +54,7 @@ impl Default for Endpoints {
             minecraft_login_url:
                 "https://api.minecraftservices.com/authentication/login_with_xbox".into(),
             minecraft_profile_url: "https://api.minecraftservices.com/minecraft/profile".into(),
+            modrinth_api_base: "https://api.modrinth.com".into(),
         }
     }
 }
@@ -210,6 +213,11 @@ pub fn hex_digest(bytes: &[u8], checksum: &Checksum) -> String {
         }
         Checksum::Sha256(_) => {
             let mut hasher = sha2::Sha256::new();
+            hasher.update(bytes);
+            hex::encode(hasher.finalize())
+        }
+        Checksum::Sha512(_) => {
+            let mut hasher = sha2::Sha512::new();
             hasher.update(bytes);
             hex::encode(hasher.finalize())
         }

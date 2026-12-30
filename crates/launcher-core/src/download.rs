@@ -241,6 +241,7 @@ async fn send_with_control(
     }
 }
 
+#[derive(Clone)]
 pub struct DownloadManager {
     network: NetworkService,
     options: DownloadOptions,
@@ -425,7 +426,7 @@ fn validate_request(request: &DownloadRequest) -> Result<()> {
     for url in &request.urls {
         validate_remote_url(url)?;
     }
-    if request.checksum.expected_hex().len() < 32 {
+    if request.checksum.expected_hex().len() != request.checksum.hex_length() {
         return Err(CoreError::UnsupportedMetadata(format!(
             "download {} has an invalid {} checksum",
             request.id,
@@ -1472,6 +1473,17 @@ async fn hash_file(path: PathBuf, checksum: Checksum) -> Result<String> {
             }
             Checksum::Sha256(_) => {
                 let mut hasher = sha2::Sha256::new();
+                loop {
+                    let read = file.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+                Ok(bytes_to_hex(&hasher.finalize()))
+            }
+            Checksum::Sha512(_) => {
+                let mut hasher = sha2::Sha512::new();
                 loop {
                     let read = file.read(&mut buffer)?;
                     if read == 0 {
