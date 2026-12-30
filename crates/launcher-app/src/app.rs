@@ -654,6 +654,58 @@ impl LauncherApp {
         progress
     }
 
+    fn task_progress_ring(
+        id: &'static str,
+        progress: TaskCenterProgress,
+        active_count: usize,
+        color: Hsla,
+        size: f32,
+        show_idle: bool,
+    ) -> Option<AnyElement> {
+        let percent = progress.fraction() * 100.0;
+        let mut label = if size >= 70. {
+            div().text_sm().font_bold()
+        } else {
+            div().text_xs().font_bold()
+        };
+        if progress.is_quantifiable() {
+            label = label.child(format!("{percent:.0}%"));
+            Some(
+                ProgressCircle::new(id)
+                    .value(percent)
+                    .color(color)
+                    .size(px(size))
+                    .accessibility_label("任务总进度")
+                    .child(label)
+                    .into_any_element(),
+            )
+        } else if active_count > 0 {
+            label = label.child("—");
+            Some(
+                ProgressCircle::new(id)
+                    .loading(true)
+                    .color(color)
+                    .size(px(size))
+                    .accessibility_label("任务总进度计算中")
+                    .child(label)
+                    .into_any_element(),
+            )
+        } else if show_idle {
+            label = label.child("0%");
+            Some(
+                ProgressCircle::new(id)
+                    .value(0.0)
+                    .color(color)
+                    .size(px(size))
+                    .accessibility_label("任务总进度")
+                    .child(label)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn record_recent_task(
         &mut self,
         category: TaskCategory,
@@ -3275,47 +3327,60 @@ impl LauncherApp {
         let sidebar_bg = cx.theme().sidebar;
         let border = cx.theme().sidebar_border;
         let sidebar_muted = cx.theme().sidebar_foreground.opacity(0.68);
-        let active_account = self
-            .accounts
-            .active()
-            .map(|account| {
-                format!(
-                    "{} · {}",
-                    account.username,
-                    account_kind_label(account.kind)
-                )
+        let sidebar_foreground = cx.theme().sidebar_foreground;
+        let primary = cx.theme().primary;
+        let popover = cx.theme().popover;
+        let active_tasks = self.active_task_count();
+        let overall_progress = self.task_center_progress();
+        let task_progress_ring = Self::task_progress_ring(
+            "sidebar-task-progress",
+            overall_progress,
+            active_tasks,
+            primary,
+            58.0,
+            true,
+        );
+        let mut task_card_row = h_flex().gap_4().items_center();
+        if let Some(ring) = task_progress_ring {
+            task_card_row = task_card_row.child(ring);
+        }
+        task_card_row = task_card_row.child(
+            v_flex()
+                .gap_1()
+                .min_w_0()
+                .flex_1()
+                .child(div().text_xs().text_color(sidebar_muted).child("任务"))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_bold()
+                        .text_color(sidebar_foreground)
+                        .child(format!("{active_tasks} 个进行中")),
+                ),
+        );
+        let task_summary_card = v_flex()
+            .id("sidebar-task-summary")
+            .w_full()
+            .p_4()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(if active_tasks > 0 {
+                primary.opacity(0.45)
+            } else {
+                border
             })
-            .unwrap_or_else(|| "尚未登录".into());
-        let task_text = if self.download.active {
-            if self.download.cancelling {
-                "正在取消任务".to_owned()
-            } else if self.download.paused {
-                "下载已暂停".to_owned()
-            } else if let Some(stage) = self.download.stage.as_deref() {
-                stage.to_owned()
-            } else if self.download.progress.total_files == 0 {
-                "准备下载任务".to_owned()
+            .bg(if active_tasks > 0 {
+                primary.opacity(0.08)
             } else {
-                format!(
-                    "下载中 {}/{}",
-                    self.download.progress.completed_files, self.download.progress.total_files
-                )
-            }
-        } else if self.java_download.active {
-            self.java_download.stage.clone()
-        } else if self.java_disk_scan_running {
-            if self.java_disk_scan_inspecting {
-                "正在验证候选 Java".to_owned()
-            } else {
-                "正在全盘扫描 Java".to_owned()
-            }
-        } else if let Some(name) = self.launching.values().next() {
-            format!("正在启动 {name}")
-        } else if self.active_task_count() > 0 {
-            format!("{} 个游戏运行中", self.active_task_count())
-        } else {
-            "没有进行中的任务".to_owned()
-        };
+                popover
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Tasks;
+                this.notice = None;
+                cx.notify();
+            }))
+            .child(task_card_row);
 
         let item = |label: &'static str,
                     icon: IconName,
@@ -3390,16 +3455,7 @@ impl LauncherApp {
                     item("设置", IconName::Settings, Page::Settings, self.page, cx),
                 ])),
             )
-            .footer(
-                SidebarFooter::new().child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(div().text_xs().text_color(sidebar_muted).child("当前账户"))
-                        .child(div().text_sm().font_bold().child(active_account))
-                        .child(div().text_xs().text_color(sidebar_muted).child(task_text)),
-                ),
-            );
+            .footer(SidebarFooter::new().child(task_summary_card));
         div()
             .relative()
             .w(px(236.))
@@ -3822,34 +3878,14 @@ impl LauncherApp {
             format!("总进度 — · 最近记录 {recent_count} 项")
         };
 
-        let progress_ring = if overall_progress.is_quantifiable() {
-            Some(
-                ProgressCircle::new("tasks-overall-progress")
-                    .value(overall_percent)
-                    .color(primary)
-                    .size(px(76.))
-                    .accessibility_label("任务总进度")
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_bold()
-                            .child(format!("{overall_percent:.0}%")),
-                    )
-                    .into_any_element(),
-            )
-        } else if active_count > 0 {
-            Some(
-                ProgressCircle::new("tasks-overall-progress")
-                    .loading(true)
-                    .color(primary)
-                    .size(px(76.))
-                    .accessibility_label("任务总进度计算中")
-                    .child(div().text_sm().font_bold().child("—"))
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let progress_ring = Self::task_progress_ring(
+            "tasks-overall-progress",
+            overall_progress,
+            active_count,
+            primary,
+            76.0,
+            false,
+        );
         let mut header_row = h_flex().w_full().gap_4().items_center();
         if let Some(ring) = progress_ring {
             header_row = header_row.child(ring);
