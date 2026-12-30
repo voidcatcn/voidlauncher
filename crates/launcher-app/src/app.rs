@@ -4213,19 +4213,6 @@ impl LauncherApp {
                     });
                     let requires_curseforge_key = project.source == ContentSource::CurseForge
                         && !self.curseforge_api_key_configured;
-                    let merged_sources = project
-                        .alternate_sources
-                        .iter()
-                        .map(|source| source.label())
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    let merged_badge =
-                        (!merged_sources.is_empty()).then(|| format!("已合并 {merged_sources}"));
-                    let source_summary = if merged_sources.is_empty() {
-                        project.source.label().to_owned()
-                    } else {
-                        format!("主源 {} · 已合并 {merged_sources}", project.source.label())
-                    };
                     let avatar = first_visible_char(&project.title);
                     let description = if project.description.trim().is_empty() {
                         "没有提供简介".to_owned()
@@ -4287,9 +4274,6 @@ impl LauncherApp {
                                             .when(!installing && compatible, |row| {
                                                 row.child(status_badge("适配当前实例", success))
                                             })
-                                            .when_some(merged_badge, |row, label| {
-                                                row.child(status_badge(label, primary))
-                                            })
                                             .when(!project.downloadable, |row| {
                                                 row.child(status_badge("不可直接下载", warning))
                                             }),
@@ -4303,8 +4287,9 @@ impl LauncherApp {
                                             .children(category_badges),
                                     )
                                     .child(div().text_xs().text_color(muted_fg).child(format!(
-                                        "{author} · {} 次下载 · {source_summary}",
-                                        format_download_count(project.downloads)
+                                        "{author} · {} 次下载 · {}",
+                                        format_download_count(project.downloads),
+                                        project.source.label()
                                     ))),
                             )
                             .child(

@@ -48,7 +48,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 支持 SHA-1 / SHA-256 / SHA-512 强制校验；CurseForge 旧文件仅在未提供 SHA-1 时使用官方返回的 MD5 回退校验，`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退保持统一。
 - 支持 Modrinth 模组与整合包搜索、兼容版本筛选和安装：模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，复用统一多线程下载队列、哈希校验、暂停、继续与取消。
 - 支持 CurseForge 官方 API 的模组与整合包搜索、安装：使用用户提供的 CurseForge for Studios API Key，解析 `.zip` 整合包根目录 `manifest.json`，批量查询文件元数据、下载必需文件并安全解压 `overrides`；作者禁止第三方分发的文件明确报错。
-- 默认使用“自动合并”搜索同时查询 Modrinth 与 CurseForge：仅当项目名与作者在规范化大小写和空白后严格匹配，并且 GitHub 仓库或 Discord 服务器至少有一个明确匹配时才视为重复项；重复项保留 Modrinth 为主下载源并显示“已合并 CurseForge”，CurseForge 缺少 Key 或请求失败时显式提示并保留 Modrinth 结果。
+- 默认使用“自动合并”搜索同时查询 Modrinth 与 CurseForge：仅当项目名与作者在规范化大小写和空白后严格匹配，并且 GitHub 仓库或 Discord 服务器至少有一个明确匹配时才视为重复项；重复项内部保留 Modrinth 为主下载源但按正常条目显示，不增加合并标注，CurseForge 缺少 Key 或请求失败时显式提示并保留 Modrinth 结果。
 - 内容安装只作用于当前选中的 Fabric / Forge / NeoForge / Quilt 实例，安装前校验 Minecraft 版本与加载器依赖；实例运行或独占锁被占用时拒绝写入，不触碰其他实例或未选中的游戏目录。
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现、用户手动指定 Java、全盘扫描 Java，以及按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载并安装 JDK。
 - 账户令牌与 CurseForge API Key 写入系统凭据库；凭据库不可用时只保留当前会话，不写明文，也支持 `CURSEFORGE_API_KEY` 环境变量。
