@@ -68,16 +68,11 @@ cargo test -p launcher-core --test live_curseforge -- --ignored
 
 CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios API Key，启动器不会内置共享密钥。请在设置页“CurseForge 内容源”中填写并保存；密钥优先写入系统凭据库，系统凭据库不可用时只保留本次会话。也可使用环境变量 `CURSEFORGE_API_KEY`。
 
-## Microsoft 登录前置条件
+## Microsoft 登录
 
-启动器不内置第三方 Azure 客户端 ID，也不应复用其他启动器的客户端 ID。使用 Microsoft 登录前：
+当前为临时兼容方案：默认使用 Prism Launcher 公开的 Azure 公共客户端 ID，因此 Microsoft 登录页显示 **Prism Launcher** 属于正常情况。可直接在账户页点击“登录 Microsoft”，登录通过系统浏览器 + OAuth 2.0 Authorization Code + PKCE 完成，启动器不会接触 Microsoft 密码。
 
-1. 在 Microsoft Entra / Azure 应用注册中创建桌面客户端应用。
-2. 在“移动和桌面应用程序”平台添加回环重定向 URI `http://localhost`。
-3. 将应用客户端 ID 填入 Void Launcher 的设置页并保存。
-4. 在账户页点击“打开浏览器登录 Microsoft”。
-
-登录通过系统浏览器完成，启动器不会接触 Microsoft 密码。Yggdrasil 登录无需该客户端 ID。
+如需使用自己的应用注册，可在设置页填写 Azure Client ID 覆盖；自定义应用需支持个人 Microsoft 账户、作为公共客户端启用，并添加 `http://localhost` 回环重定向 URI。后续正式发布时应替换为 Void Launcher 专属应用注册。Yggdrasil 登录无需该客户端 ID。
 
 ## 首版边界
 

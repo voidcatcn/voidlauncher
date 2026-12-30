@@ -50,4 +50,4 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - `launcher-core`：`model`、`network`、`download`、`install`、`content`、`modrinth`、`curseforge`、`auth`、`launch`、`discovery`、`storage`、`services`、`extensions`。
 - `launcher-app`：GPUI + gpui-kit 单窗口界面与后台 Tokio 事件桥。
 - 扩展 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
-- Microsoft 登录使用系统浏览器回环回调；部署方需要提供自己的 Azure 公共客户端 ID，并在应用注册中配置 `http://localhost` 回环重定向。
+- Microsoft 登录使用系统浏览器回环回调；当前临时默认使用 Prism Launcher 公开的 Azure 公共客户端 ID，登录页显示 Prism Launcher 属于正常情况。设置页可覆盖为用户自己的 Azure Client ID，正式发布前应替换为 Void Launcher 专属应用注册。

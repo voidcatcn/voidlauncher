@@ -33,7 +33,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 账户体系同时支持 Microsoft 正版、用户可见离线账户和 Yggdrasil / authlib-injector。
 - 主页只保留三个核心区：大圆皮肤头像与名称、固定展示的实例切换面板、大号“启动”；下载进度等临时状态只在任务进行时出现。
 - 主页实例区域固定展示切换面板：顶部显示当前实例名与“浏览实例”按钮，下方横向展示已收藏实例；没有收藏时直接显示“没有常用实例”。实例页提供收藏/取消收藏操作，已收藏实例按当前实例、最近启动时间、创建时间排序。
-- Microsoft 登录由系统浏览器完成；Azure 公共客户端 ID 由部署者或用户提供，启动器不内置第三方客户端 ID。
+- Microsoft 登录由系统浏览器完成；当前临时使用 Prism Launcher 的公开 Azure 公共客户端 ID 作为兼容默认值，登录页显示 Prism Launcher 属于正常情况。用户可在设置页填写自己的 Azure Client ID 覆盖，后续应替换为 Void Launcher 专属应用注册。
 - 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
 - 内容源只信任 Modrinth 与 CurseForge 官方 API；源选择、CurseForge API Key 缺失、权限不足和作者禁止分发都必须显式呈现，不静默切换来源。
 - 镜像下载失败后切换 Mojang 官方源时，界面必须明确提示并记录在任务信息中，禁止静默回退。
@@ -64,7 +64,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 首版不包含启动器自更新、新闻流与遥测；内容源只接 Modrinth 与 CurseForge 官方 API，不硬编码 CurseForge API Key，也不在内容源之间静默回退。
 - 不提供动态插件 ABI；扩展点保持为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
 - 非 HTTPS 地址只允许本机回环开发用途。
-- 真实正版账户端到端启动仍依赖部署者配置 Azure Client ID 和用户提供真实账户。
+- 真实正版账户端到端启动使用临时 Prism Launcher 客户端 ID 或用户自定义 Azure Client ID，并依赖用户提供真实 Microsoft 账户；上线前应替换为 Void Launcher 专属应用注册。
 
 ## Brand Commitments
 

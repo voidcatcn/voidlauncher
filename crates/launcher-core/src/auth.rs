@@ -18,6 +18,18 @@ use crate::storage::AccountKind;
 use crate::storage::AccountRecord;
 
 const MICROSOFT_SCOPE: &str = "XboxLive.signin offline_access";
+/// Temporary compatibility default from PrismLauncher/PrismLauncher.
+/// Source: https://github.com/PrismLauncher/PrismLauncher/blob/develop/CMakeLists.txt
+/// Microsoft login will display Prism Launcher until Void Launcher has its own app registration.
+pub const DEFAULT_MICROSOFT_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
+
+pub fn effective_microsoft_client_id(configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_MICROSOFT_CLIENT_ID)
+        .to_owned()
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
@@ -182,10 +194,8 @@ impl AuthService {
             }
             AccountKind::Yggdrasil => self.refresh_yggdrasil(account).await,
             AccountKind::Microsoft => {
-                let client_id = msa_client_id
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or(CoreError::MissingMicrosoftClientId)?;
-                self.refresh_microsoft(account, client_id).await
+                let client_id = effective_microsoft_client_id(msa_client_id);
+                self.refresh_microsoft(account, &client_id).await
             }
         }
     }
@@ -323,17 +333,18 @@ impl AuthService {
 }
 
 impl AuthService {
-    pub async fn login_microsoft(&self, client_id: &str) -> Result<(AccountRecord, AuthSession)> {
-        if client_id.trim().is_empty() {
-            return Err(CoreError::MissingMicrosoftClientId);
-        }
+    pub async fn login_microsoft(
+        &self,
+        configured_client_id: Option<&str>,
+    ) -> Result<(AccountRecord, AuthSession)> {
+        let client_id = effective_microsoft_client_id(configured_client_id);
         let flow = PkceFlow::new();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let redirect_uri = format!("http://localhost:{port}/callback");
         let authorize_url = build_microsoft_authorize_url(
             &self.network.endpoints().msa_authorize_url,
-            client_id,
+            &client_id,
             &redirect_uri,
             &flow,
         )?;
@@ -343,7 +354,7 @@ impl AuthService {
         let tokens = exchange_microsoft_code(
             self.network.client(),
             &self.network.endpoints().msa_token_url,
-            client_id,
+            &client_id,
             &code,
             &redirect_uri,
             &flow.verifier,
@@ -377,7 +388,7 @@ impl AuthService {
             access_token: chain.minecraft_access_token,
             user_type: "msa".into(),
             xuid: chain.xuid,
-            client_id: Some(client_id.to_owned()),
+            client_id: Some(client_id),
             authlib_server: None,
             expires_at: Some(Utc::now() + chrono::Duration::seconds(chain.expires_in as i64)),
             persisted,
@@ -861,6 +872,22 @@ struct YggdrasilProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microsoft_client_id_uses_override_or_temporary_default() {
+        assert_eq!(
+            effective_microsoft_client_id(None),
+            DEFAULT_MICROSOFT_CLIENT_ID
+        );
+        assert_eq!(
+            effective_microsoft_client_id(Some("   ")),
+            DEFAULT_MICROSOFT_CLIENT_ID
+        );
+        assert_eq!(
+            effective_microsoft_client_id(Some(" custom-id ")),
+            "custom-id"
+        );
+    }
 
     #[test]
     fn offline_uuid_matches_java_name_uuid_algorithm() {

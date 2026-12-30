@@ -16,7 +16,10 @@ pub mod services;
 pub mod skin;
 pub mod storage;
 
-pub use auth::{AuthService, AuthSession, offline_uuid};
+pub use auth::{
+    AuthService, AuthSession, DEFAULT_MICROSOFT_CLIENT_ID, effective_microsoft_client_id,
+    offline_uuid,
+};
 pub use content::{
     CURSEFORGE_API_KEY_ENTRY, ContentInstallOutcome, ContentInstallRequest, ContentKind,
     ContentProject, ContentSearchResult, ContentSource, InstalledModRecord, InstalledModpackRecord,

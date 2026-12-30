@@ -27,8 +27,9 @@ use launcher_core::{
     InstalledVersion, InstanceRecord, InstanceSource, InstancesFile, JavaDownloadEvent,
     JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService, LauncherServices,
     LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
-    discover_local_versions, normalize_modrinth_loader, resolve_instance_minecraft_version,
-    save_accounts, save_instances, save_settings, skin, split_arguments,
+    discover_local_versions, effective_microsoft_client_id, normalize_modrinth_loader,
+    resolve_instance_minecraft_version, save_accounts, save_instances, save_settings, skin,
+    split_arguments,
 };
 use launcher_platform::{
     AppPaths, ArchKind, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress,
@@ -418,7 +419,7 @@ impl LauncherApp {
             msa_client_id: text_input(
                 window,
                 cx,
-                "Azure 应用客户端 ID",
+                "可选：自定义 Azure 应用客户端 ID",
                 settings.msa_client_id.as_deref().unwrap_or(""),
             ),
             curseforge_api_key: password_input(window, cx, "CurseForge API Key"),
@@ -1805,27 +1806,22 @@ impl LauncherApp {
     }
 
     fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
-        let client_id = {
+        let configured_client_id = {
             let entered = input_value(&self.inputs.msa_client_id, cx);
             if entered.is_empty() {
-                self.settings.msa_client_id.clone().unwrap_or_default()
+                self.settings.msa_client_id.clone()
             } else {
-                entered
+                Some(entered)
             }
         };
-        if client_id.is_empty() {
-            self.set_notice(
-                NoticeKind::Error,
-                "Microsoft 登录需要先在设置页填写 Azure 应用客户端 ID",
-            );
-            cx.notify();
-            return;
-        }
         let auth = self.services.auth().clone();
         let tx = self.event_tx.clone();
-        self.set_notice(NoticeKind::Info, "已打开系统浏览器，请完成 Microsoft 登录…");
+        self.set_notice(
+            NoticeKind::Info,
+            "已打开系统浏览器，请完成 Microsoft 登录；临时兼容模式下登录页可能显示 Prism Launcher…",
+        );
         self.runtime.spawn(async move {
-            match auth.login_microsoft(&client_id).await {
+            match auth.login_microsoft(configured_client_id.as_deref()).await {
                 Ok((record, session)) => {
                     let _ = tx.send(UiEvent::AuthSucceeded { record, session });
                 }
@@ -4516,21 +4512,37 @@ impl LauncherApp {
                     ),
             );
 
-        let has_client_id = self
+        let has_custom_client_id = self
             .settings
             .msa_client_id
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty());
+        let has_client_id =
+            !effective_microsoft_client_id(self.settings.msa_client_id.as_deref()).is_empty();
         let microsoft = Self::card(cx)
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_lg().font_bold().child("Microsoft 正版账户"))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().text_lg().font_bold().child("Microsoft 正版账户"))
+                            .child(status_badge(
+                                if has_custom_client_id {
+                                    "自定义客户端"
+                                } else {
+                                    "临时兼容"
+                                },
+                                if has_custom_client_id { success } else { warning },
+                            )),
+                    )
                     .child(div().text_sm().text_color(muted_fg).child(
                         "使用系统浏览器 + OAuth 2.0 Authorization Code + PKCE；启动器不接触 Microsoft 密码。",
                     )),
             )
-            .when(!has_client_id, |card| {
+            .when(!has_custom_client_id, |card| {
                 card.child(
                     div()
                         .rounded(px(12.))
@@ -4546,13 +4558,13 @@ impl LauncherApp {
                                     div()
                                         .text_sm()
                                         .font_bold()
-                                        .child("尚未配置 Azure 应用客户端 ID"),
+                                        .child("临时使用 Prism Launcher 公共客户端"),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(muted_fg)
-                                        .child("请在设置页填写并保存后再登录。"),
+                                        .child("Microsoft 登录页显示 Prism Launcher 属于正常情况；可在设置页填写自己的 Azure Client ID 覆盖。"),
                                 ),
                         ),
                 )
@@ -5034,11 +5046,19 @@ impl LauncherApp {
                     ),
             )
             .child(
-                labeled_input(
-                    "Microsoft OAuth 客户端 ID（Azure 应用注册）",
-                    &self.inputs.msa_client_id,
-                    520.,
-                ),
+                v_flex()
+                    .gap_2()
+                    .child(labeled_input(
+                        "Microsoft OAuth 客户端 ID（可选覆盖）",
+                        &self.inputs.msa_client_id,
+                        520.,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("留空时临时使用 Prism Launcher 的公开 Azure 客户端 ID；登录页显示 Prism Launcher 属于正常情况。"),
+                    ),
             )
             .child(
                 h_flex().gap_4().child(
