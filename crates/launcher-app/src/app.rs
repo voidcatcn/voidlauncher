@@ -3450,7 +3450,6 @@ impl LauncherApp {
                         self.page,
                         cx,
                     ),
-                    item("任务中心", IconName::Loader, Page::Tasks, self.page, cx),
                     item("账户", IconName::CircleUser, Page::Accounts, self.page, cx),
                     item("设置", IconName::Settings, Page::Settings, self.page, cx),
                 ])),
