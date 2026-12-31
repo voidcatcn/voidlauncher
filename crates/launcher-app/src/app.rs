@@ -3328,18 +3328,35 @@ impl LauncherApp {
         let border = cx.theme().sidebar_border;
         let sidebar_muted = cx.theme().sidebar_foreground.opacity(0.68);
         let sidebar_foreground = cx.theme().sidebar_foreground;
+        let sidebar_accent = cx.theme().sidebar_accent;
+        let sidebar_accent_foreground = cx.theme().sidebar_accent_foreground;
         let primary = cx.theme().primary;
         let popover = cx.theme().popover;
+        let task_selected = self.page == Page::Tasks;
         let active_tasks = self.active_task_count();
         let overall_progress = self.task_center_progress();
         let task_progress_ring = Self::task_progress_ring(
             "sidebar-task-progress",
             overall_progress,
             active_tasks,
-            primary,
+            if task_selected {
+                sidebar_accent_foreground
+            } else {
+                primary
+            },
             58.0,
             true,
         );
+        let task_label_color = if task_selected {
+            sidebar_accent_foreground
+        } else {
+            sidebar_muted
+        };
+        let task_count_color = if task_selected {
+            sidebar_accent_foreground
+        } else {
+            sidebar_foreground
+        };
         let mut task_card_row = h_flex().gap_4().items_center();
         if let Some(ring) = task_progress_ring {
             task_card_row = task_card_row.child(ring);
@@ -3349,12 +3366,12 @@ impl LauncherApp {
                 .gap_1()
                 .min_w_0()
                 .flex_1()
-                .child(div().text_xs().text_color(sidebar_muted).child("任务"))
+                .child(div().text_xs().text_color(task_label_color).child("任务"))
                 .child(
                     div()
                         .text_lg()
                         .font_bold()
-                        .text_color(sidebar_foreground)
+                        .text_color(task_count_color)
                         .child(format!("{active_tasks} 个进行中")),
                 ),
         );
@@ -3364,12 +3381,16 @@ impl LauncherApp {
             .p_4()
             .rounded(px(14.))
             .border_1()
-            .border_color(if active_tasks > 0 {
+            .border_color(if task_selected {
+                sidebar_accent
+            } else if active_tasks > 0 {
                 primary.opacity(0.45)
             } else {
                 border
             })
-            .bg(if active_tasks > 0 {
+            .bg(if task_selected {
+                sidebar_accent
+            } else if active_tasks > 0 {
                 primary.opacity(0.08)
             } else {
                 popover
