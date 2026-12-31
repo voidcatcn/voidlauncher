@@ -912,23 +912,8 @@ impl LauncherApp {
                             } = search;
                             self.content_results = hits;
                             self.content_total_hits = total_hits;
-                            self.content_warnings = warnings.clone();
+                            self.content_warnings = warnings;
                             self.content_loaded = true;
-                            let count = self.content_results.len();
-                            let summary = format!(
-                                "{} {}搜索完成：找到 {} 项，显示前 {count} 项",
-                                mode.label(),
-                                kind.label(),
-                                total_hits
-                            );
-                            if warnings.is_empty() {
-                                self.set_notice(NoticeKind::Success, summary);
-                            } else {
-                                self.set_notice(
-                                    NoticeKind::Warning,
-                                    format!("{summary}；{}", warnings.join("；")),
-                                );
-                            }
                         }
                         Err(TaskError::Cancelled) => {
                             self.content_warnings.clear();
@@ -1650,17 +1635,7 @@ impl LauncherApp {
         self.content_results.clear();
         self.content_total_hits = 0;
         self.content_warnings.clear();
-        self.set_notice(
-            NoticeKind::Info,
-            format!(
-                "{}…",
-                if mode == ContentSearchMode::Merged {
-                    format!("正在搜索并合并 Modrinth 与 CurseForge {}", kind.label())
-                } else {
-                    format!("正在搜索 {} {}", mode.label(), kind.label())
-                }
-            ),
-        );
+        self.notice = None;
         let services = self.services.clone();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
@@ -3500,6 +3475,7 @@ impl LauncherApp {
             arch_label(self.platform.arch),
             format_bytes(self.platform.total_memory_bytes)
         );
+        let show_refresh = matches!(self.page, Page::Home | Page::Instances | Page::Versions);
         h_flex()
             .h(px(72.))
             .flex_shrink_0()
@@ -3524,14 +3500,17 @@ impl LauncherApp {
                 h_flex()
                     .gap_4()
                     .items_center()
-                    .child(
-                        Button::new("header-refresh-versions")
-                            .header_action()
-                            .secondary()
-                            .label("刷新版本")
-                            .disabled(self.versions_loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
-                    )
+                    .flex_shrink_0()
+                    .when(show_refresh, |row| {
+                        row.child(
+                            Button::new("header-refresh-versions")
+                                .header_action()
+                                .secondary()
+                                .label("刷新版本")
+                                .disabled(self.versions_loading)
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_versions(cx))),
+                        )
+                    })
                     .when(self.page != Page::Settings, |row| {
                         row.child(
                             Button::new("header-open-settings")
@@ -3881,21 +3860,21 @@ impl LauncherApp {
         let progress_summary = if overall_progress.is_quantifiable() {
             if overall_progress.bytes_total > 0 {
                 format!(
-                    "总进度 {:.1}% · {} / {} · {active_count} 个任务进行中",
+                    "总进度 {:.1}% · {} / {}",
                     overall_percent,
                     format_bytes(overall_progress.bytes_downloaded),
                     format_bytes(overall_progress.bytes_total)
                 )
             } else {
                 format!(
-                    "总进度 {:.1}% · {}/{} 个文件 · {active_count} 个任务进行中",
+                    "总进度 {:.1}% · {}/{} 个文件",
                     overall_percent, overall_progress.files_completed, overall_progress.files_total
                 )
             }
         } else if active_count > 0 {
-            format!("总进度 — · {active_count} 个任务进行中")
+            "总进度 —".to_owned()
         } else {
-            format!("总进度 — · 最近记录 {recent_count} 项")
+            "总进度 0%".to_owned()
         };
 
         let progress_ring = Self::task_progress_ring(
@@ -3904,7 +3883,7 @@ impl LauncherApp {
             active_count,
             primary,
             76.0,
-            false,
+            true,
         );
         let mut header_row = h_flex().w_full().gap_4().items_center();
         if let Some(ring) = progress_ring {
@@ -3924,7 +3903,7 @@ impl LauncherApp {
                         .child(progress_summary),
                 )
                 .child(div().text_xs().text_color(muted_fg).child(format!(
-                    "进行中 {active_count} 项 · 最近记录 {recent_count} 项 · 下载、加载器安装、Java 下载与扫描、游戏启动和运行状态集中显示"
+                    "进行中 {active_count} 项 · 最近记录 {recent_count} 项"
                 ))),
         );
         let header = Self::card(cx).child(header_row);
@@ -4334,20 +4313,25 @@ impl LauncherApp {
                     .items_center()
                     .gap_4()
                     .child(
-                        div()
+                        v_flex()
+                            .gap_1()
                             .min_w_0()
                             .flex_1()
-                            .text_lg()
-                            .font_bold()
-                            .child(selected_instance_name)
-                            .with_animation(
-                                format!(
-                                    "home-instance-name-{}",
-                                    selected_id.as_deref().unwrap_or("none")
-                                ),
-                                Animation::new(Duration::from_millis(180))
-                                    .with_easing(ease_out_quint()),
-                                |this, delta| this.opacity(delta),
+                            .child(div().text_xs().text_color(muted_fg).child("当前实例"))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_bold()
+                                    .child(selected_instance_name)
+                                    .with_animation(
+                                        format!(
+                                            "home-instance-name-{}",
+                                            selected_id.as_deref().unwrap_or("none")
+                                        ),
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(ease_out_quint()),
+                                        |this, delta| this.opacity(delta),
+                                    ),
                             ),
                     )
                     .child(
@@ -4582,7 +4566,7 @@ impl LauncherApp {
                     div()
                         .text_xs()
                         .text_color(muted_fg)
-                        .child("在下方列表选择一个实例"),
+                        .child("在实例列表选择一个实例"),
                 )
                 .into_any_element()
         };
@@ -4644,11 +4628,9 @@ impl LauncherApp {
         if let Some(download_card) = download_card {
             page = page.child(download_card);
         }
-        page = page
-            .child(reveal("instances-local-card", 40, local_card))
-            .child(reveal("instances-form-card", 70, form))
-            .child(reveal("instances-loader-card", 85, loader_card));
+        page = page.child(reveal("instances-local-card", 30, local_card));
 
+        let mut recent_versions_card = None;
         if self.versions_loaded {
             let latest: Vec<VersionSummary> = self
                 .versions
@@ -4697,30 +4679,29 @@ impl LauncherApp {
                                 })),
                         )
                 }));
-            page = page.child(reveal(
+            recent_versions_card = Some(reveal(
                 "instances-recent-versions",
-                100,
+                115,
                 Self::card(cx)
                     .child(div().text_lg().font_bold().child("最近正式版"))
                     .child(choices),
             ));
         }
 
+        let mut instance_list = Vec::<AnyElement>::new();
         if self.instances.instances.is_empty() {
-            page = page.child(
-                reveal(
-                    "instances-empty",
-                    100,
-                    Self::card(cx).child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_lg().font_bold().child("还没有实例"))
-                            .child(div().text_sm().text_color(muted_fg).child(
-                                "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
-                            )),
-                    ),
+            instance_list.push(reveal(
+                "instances-empty",
+                50,
+                Self::card(cx).child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_lg().font_bold().child("还没有实例"))
+                        .child(div().text_sm().text_color(muted_fg).child(
+                            "填写版本 ID 后点击“创建并安装”，或先在设置中选择已有的 .minecraft 目录并扫描本机实例。",
+                        )),
                 ),
-            );
+            ));
         }
 
         let instances = self.instances.instances.clone();
@@ -4906,11 +4887,21 @@ impl LauncherApp {
                                 ),
                         ),
                 );
-            page = page.child(reveal(
+            instance_list.push(reveal(
                 format!("instance-row-{row_id}"),
-                100 + (index as u64 * 25).min(120),
+                50 + (index as u64 * 10).min(60),
                 row,
             ));
+        }
+
+        if !instance_list.is_empty() {
+            page = page.child(v_flex().w_full().gap_4().children(instance_list));
+        }
+        page = page
+            .child(reveal("instances-form-card", 90, form))
+            .child(reveal("instances-loader-card", 105, loader_card));
+        if let Some(recent_versions_card) = recent_versions_card {
+            page = page.child(recent_versions_card);
         }
 
         v_flex()
@@ -5240,44 +5231,26 @@ impl LauncherApp {
                 self.content_search_mode.label()
             )
         };
+        let search_summary_color = if self.content_loading {
+            primary
+        } else {
+            muted_fg
+        };
         let search_card = Self::card(cx)
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .flex_wrap()
+                v_flex()
+                    .gap_1()
                     .child(
-                        v_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_bold()
-                                    .child(self.content_search_mode.heading()),
-                            )
-                            .child(div().text_sm().text_color(muted_fg).child(search_summary)),
+                        div()
+                            .text_lg()
+                            .font_bold()
+                            .child(self.content_search_mode.heading()),
                     )
                     .child(
-                        h_flex()
-                            .gap_5()
-                            .items_end()
-                            .flex_wrap()
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(div().text_xs().child("搜索方式"))
-                                    .child(mode_choices),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(div().text_xs().child("内容类型"))
-                                    .child(kind_choices),
-                            ),
+                        div()
+                            .text_sm()
+                            .text_color(search_summary_color)
+                            .child(search_summary),
                     ),
             )
             .child(
@@ -5288,7 +5261,19 @@ impl LauncherApp {
                     .flex_wrap()
                     .child(
                         v_flex()
-                            .w(px(360.))
+                            .gap_2()
+                            .child(div().text_xs().child("搜索方式"))
+                            .child(mode_choices),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(div().text_xs().child("内容类型"))
+                            .child(kind_choices),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(300.))
                             .gap_2()
                             .child(div().text_xs().child("搜索内容"))
                             .child(
@@ -5414,27 +5399,7 @@ impl LauncherApp {
             ));
         }
 
-        if self.content_loading {
-            page = page.child(reveal(
-                "content-loading",
-                50,
-                Self::card(cx).child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .font_bold()
-                                .child(format!("正在搜索 {}", self.content_search_mode.label())),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(muted_fg)
-                                .child("搜索请求在后台执行，不阻塞界面。"),
-                        ),
-                ),
-            ));
-        } else if !self.content_loaded {
+        if !self.content_loading && !self.content_loaded {
             let (title, detail) = if self.content_search_mode == ContentSearchMode::CurseForge
                 && !self.curseforge_api_key_configured
             {
@@ -5459,7 +5424,7 @@ impl LauncherApp {
                         .child(div().text_sm().text_color(muted_fg).child(detail)),
                 ),
             ));
-        } else if self.content_results.is_empty() {
+        } else if !self.content_loading && self.content_results.is_empty() {
             page = page.child(reveal(
                 "content-no-results",
                 50,
@@ -5475,7 +5440,7 @@ impl LauncherApp {
                         ),
                 ),
             ));
-        } else {
+        } else if !self.content_loading {
             let can_install = target.is_some() && !self.download.active;
             let target_version = target.as_ref().map(|(_, version, _)| version.clone());
             let cards = self
@@ -6189,7 +6154,7 @@ impl LauncherApp {
             .child(div().text_xs().text_color(muted_fg).child("目标版本"))
             .child(
                 h_flex()
-                    .gap_5()
+                    .gap_4()
                     .items_center()
                     .flex_wrap()
                     .child(java_version_choices)
@@ -6308,7 +6273,7 @@ impl LauncherApp {
             ThemePreference::Dark => 2,
         };
         let theme_choices = RadioGroup::horizontal("theme-choice")
-            .gap_5()
+            .gap_4()
             .selected_index(Some(theme_index))
             .on_click(cx.listener(|this, index: &usize, window, cx| {
                 let theme = match index {
@@ -6369,7 +6334,7 @@ impl LauncherApp {
                             .child(
                                 Button::new("settings-browse-root").toolbar_action()
                                     .secondary()
-                                    .label("选择文件夹…")
+                                    .label("选择文件夹")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_minecraft_folder(cx);
                                     })),
@@ -6400,7 +6365,7 @@ impl LauncherApp {
                             .child(
                                 Button::new("settings-browse-java").toolbar_action()
                                     .secondary()
-                                    .label("选择 Java…")
+                                    .label("选择 Java")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_java_file(cx);
                                     })),
@@ -6760,7 +6725,7 @@ impl LauncherApp {
                     Button::new("onboarding-browse-root")
                         .toolbar_action()
                         .secondary()
-                        .label("选择文件夹…")
+                        .label("选择文件夹")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pick_minecraft_folder(cx);
                         })),
