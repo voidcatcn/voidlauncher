@@ -8232,9 +8232,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-util",
  "gpui-kit",
  "launcher-core",
  "launcher-platform",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

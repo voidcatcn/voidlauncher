@@ -11,9 +11,8 @@
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
 - 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验（CurseForge 旧文件缺少 SHA-1 时使用官方 MD5）、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
-- Modrinth 内容：搜索模组与整合包，按当前实例的 Minecraft 版本和 Fabric / Forge / NeoForge / Quilt 加载器筛选兼容版本；模组与整合包文件复用统一多线程下载队列，`.mrpack` 安全下载、校验并解压覆盖文件。
-- CurseForge 内容：通过官方 API 搜索模组与整合包，使用用户自己的 API Key；解析整合包 `manifest.json`、批量解析必需文件并下载，安全解压 `overrides`。作者禁止第三方分发的文件会明确报错，不绕过权限。
-- 自动合并：默认同时搜索 Modrinth 与 CurseForge；只有项目名和作者严格匹配，且 GitHub 仓库或 Discord 服务器明确匹配时才去重。重复项优先使用 Modrinth 下载但按正常结果显示，不增加合并标注，CurseForge 不可用时显式提示。
+- Modrinth 内容：搜索模组与整合包，按当前实例的 Minecraft 版本和 Fabric / Forge / NeoForge / Quilt 加载器筛选兼容版本；模组与整合包卡片显示项目图标，缺图或加载失败时退回首字符；文件复用统一多线程下载队列，`.mrpack` 安全下载、校验并解压覆盖文件。
+- CurseForge 内核：后端保留官方 API 搜索、整合包解析、图标映射与自动合并实现及测试，但当前界面暂时删除 CurseForge 入口、API Key 设置与合并展示，后续恢复时不需要重写内核。
 - Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java，支持全盘扫描（带进度与取消）及下载 Java 8 / 17 / 21 / 25；下载按 GraalVM → Zulu → OpenJDK（Temurin）顺序显式回退，留空时按版本要求使用 Mojang Runtime 或系统 Java，Java 17 缺失时回退 Java 21。
 - 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector；离线账户支持 PNG 皮肤，并通过启动器管理的本地资源包生效。
 - 凭据：系统凭据库；不可用时降级为当前会话内存，不写明文。
@@ -22,7 +21,7 @@
 - 首次启动 OOBE：设置 Minecraft 根目录，默认位置已预填，可用系统文件夹选择器选择目录；后续可在设置页修改，已有实例不会被移动，选择目录后会自动扫描本机实例。
 - 启动：规则过滤、跨平台参数替换、natives 安全解压、进程组 / Windows Job Object 进程树回收、日志捕获与令牌脱敏。
 - 任务中心：集中展示下载安装、加载器/整合包、Java 下载、全盘 Java 扫描、游戏启动中与运行中任务；顶部以圆形进度环显示当前可量化任务的聚合总进度、百分比与字节数，提供对应暂停、继续、取消和停止动作，并保留本次会话最近任务记录。
-- 界面：精简主页（大圆皮肤头像与名称、实例切换、启动）、实例、版本安装、模组与整合包、账户、设置；实例页优先展示现有实例，内容搜索状态在卡片内收敛，顶部只保留页面相关动作；任务中心不占导航项，侧边栏底部圆形总进度环任务卡片即唯一入口并在选中时使用与其他导航项一致的强调色；色系采用 Material Design 3，支持跟随系统 / 亮色 / 暗色主题。
+- 界面：精简主页（大圆皮肤头像与名称、实例切换、启动）、实例、版本安装、模组与整合包、账户、设置；模组与整合包卡片显示 Modrinth 项目图标并在缺图时退回首字符，当前不显示 CurseForge；实例页优先展示现有实例，内容搜索状态在卡片内收敛，顶部只保留页面相关动作；任务中心不占导航项，侧边栏底部圆形总进度环任务卡片即唯一入口并在选中时使用与其他导航项一致的强调色；色系采用 Material Design 3，支持跟随系统 / 亮色 / 暗色主题。
 - 平台操作边界：`launcher-platform` 统一封装目录、凭据库、文件锁、进程树、Java 探测、系统内存、浏览器打开与原生目录选择器。
 
 ## 工作区
@@ -61,7 +60,7 @@ Modrinth 联网搜索与真实模组下载冒烟：
 cargo test -p launcher-core --test live_modrinth -- --ignored
 ```
 
-CurseForge 联网搜索冒烟（先设置环境变量 `CURSEFORGE_API_KEY`）：
+CurseForge 内核联网搜索冒烟（先设置环境变量 `CURSEFORGE_API_KEY`；当前界面不暴露该来源）：
 
 ```powershell
 cargo test -p launcher-core --test live_curseforge -- --ignored
@@ -73,9 +72,9 @@ Forge / NeoForge 官方安装器联网冒烟（需本机 Java）：
 cargo test -p launcher-core --test live_loader -- --ignored
 ```
 
-## CurseForge 前置条件
+## CurseForge 内核前置条件（暂未在界面开放）
 
-CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios API Key，启动器不会内置共享密钥。请在设置页“CurseForge 内容源”中填写并保存；密钥优先写入系统凭据库，系统凭据库不可用时只保留本次会话。也可使用环境变量 `CURSEFORGE_API_KEY`。
+CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios API Key，启动器不会内置共享密钥。当前界面暂时删除 CurseForge 入口与 API Key 设置；内核适配和联网冒烟仍保留，手工测试时可使用环境变量 `CURSEFORGE_API_KEY`。后续恢复界面时再提供系统凭据库与会话内配置入口。
 
 ## Microsoft 登录
 
@@ -85,9 +84,9 @@ CurseForge 官方 REST API 必须使用调用方自己的 CurseForge for Studios
 
 ## 首版边界
 
-- 暂不实现 Quilt 加载器本体的下载安装；仍会识别并按现有元数据启动本机已有 Quilt 实例，并向其中安装兼容的 Modrinth 或 CurseForge 模组与整合包。
+- 暂不实现 Quilt 加载器本体的下载安装；仍会识别并按现有元数据启动本机已有 Quilt 实例，并向其中安装兼容的 Modrinth 模组与整合包。
 - 暂不实现 `old_beta` / `old_alpha` 旧版本解析。
-- 暂不实现启动器自更新、新闻流、遥测、CurseForge 以外的其他第三方内容源，也不在内容源之间静默回退。
+- 暂不实现启动器自更新、新闻流、遥测和其他第三方内容源；当前界面只开放 Modrinth，CurseForge 内核保留但暂不暴露，也不在内容源之间静默回退。
 - 移除实例记录不会删除游戏目录；共享缓存按保守策略保留。
 - 核心扩展点保留为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook` 方向。
 

@@ -198,6 +198,8 @@ struct ApiSearchHit {
     project_id: String,
     title: String,
     #[serde(default)]
+    icon_url: Option<String>,
+    #[serde(default)]
     description: String,
     #[serde(default)]
     author: String,
@@ -215,6 +217,7 @@ impl From<ApiSearchHit> for ContentProject {
             id: hit.project_id,
             source: ContentSource::Modrinth,
             title: hit.title,
+            icon_url: hit.icon_url.filter(|value| !value.trim().is_empty()),
             description: hit.description,
             authors: if hit.author.trim().is_empty() {
                 Vec::new()
@@ -418,6 +421,30 @@ mod tests {
             primary,
             size: None,
         }
+    }
+
+    #[test]
+    fn maps_modrinth_icon_url_and_discards_blank_values() {
+        let project: ContentProject = serde_json::from_value::<ApiSearchHit>(serde_json::json!({
+            "project_id": "AANobbMI",
+            "title": "Sodium",
+            "icon_url": "https://cdn.modrinth.com/data/AANobbMI/icon.webp"
+        }))
+        .expect("search hit")
+        .into();
+        assert_eq!(
+            project.icon_url.as_deref(),
+            Some("https://cdn.modrinth.com/data/AANobbMI/icon.webp")
+        );
+
+        let blank: ContentProject = serde_json::from_value::<ApiSearchHit>(serde_json::json!({
+            "project_id": "blank",
+            "title": "Blank",
+            "icon_url": "  "
+        }))
+        .expect("search hit")
+        .into();
+        assert!(blank.icon_url.is_none());
     }
 }
 

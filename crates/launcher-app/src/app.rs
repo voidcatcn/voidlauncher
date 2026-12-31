@@ -21,16 +21,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use launcher_core::{
-    AccountKind, AccountRecord, AccountsFile, AuthSession, CURSEFORGE_API_KEY_ENTRY,
-    ContentInstallOutcome, ContentInstallRequest, ContentKind, ContentLayout, ContentProject,
-    ContentSearchMode, ContentSearchResult, ContentSource, CoreError, DownloadControl,
-    DownloadEvent, DownloadProgress, DownloadedJava, GameDirectoryMode, GameStatus, InstallRequest,
-    InstalledLoader, InstalledVersion, InstanceRecord, InstanceSource, InstancesFile,
-    JavaDownloadEvent, JavaDownloadSource, JavaDownloader, LaunchOptions, LaunchService,
-    LauncherServices, LoaderInstallRequest, LoaderKind, LocalVersion, RunningGame, ThemePreference,
-    VersionManifest, VersionSummary, discover_local_versions, effective_microsoft_client_id,
-    merge_content_results, normalize_modrinth_loader, resolve_instance_minecraft_version,
-    save_accounts, save_instances, save_settings, skin, split_arguments,
+    AccountKind, AccountRecord, AccountsFile, AuthSession, ContentInstallOutcome,
+    ContentInstallRequest, ContentKind, ContentLayout, ContentProject, ContentSearchResult,
+    ContentSource, CoreError, DownloadControl, DownloadEvent, DownloadProgress, DownloadedJava,
+    GameDirectoryMode, GameStatus, InstallRequest, InstalledLoader, InstalledVersion,
+    InstanceRecord, InstanceSource, InstancesFile, JavaDownloadEvent, JavaDownloadSource,
+    JavaDownloader, LaunchOptions, LaunchService, LauncherServices, LoaderInstallRequest,
+    LoaderKind, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
+    discover_local_versions, effective_microsoft_client_id, normalize_modrinth_loader,
+    resolve_instance_minecraft_version, save_accounts, save_instances, save_settings, skin,
+    split_arguments,
 };
 use launcher_platform::{
     AppPaths, ArchKind, CredentialStore, InstanceLock, JavaInstallation, JavaScanProgress,
@@ -107,7 +107,6 @@ struct FormInputs {
     ygg_username: Entity<InputState>,
     ygg_password: Entity<InputState>,
     msa_client_id: Entity<InputState>,
-    curseforge_api_key: Entity<InputState>,
     concurrency: Entity<InputState>,
 }
 
@@ -285,7 +284,6 @@ enum UiEvent {
     },
     ContentSearchFinished {
         request_id: u64,
-        mode: ContentSearchMode,
         kind: ContentKind,
         result: std::result::Result<ContentSearchResult, TaskError>,
     },
@@ -345,7 +343,6 @@ pub struct LauncherApp {
     versions_loaded: bool,
     versions_loading: bool,
     show_snapshots: bool,
-    content_search_mode: ContentSearchMode,
     content_kind: ContentKind,
     content_results: Vec<ContentProject>,
     content_warnings: Vec<String>,
@@ -354,8 +351,6 @@ pub struct LauncherApp {
     content_loading: bool,
     content_search_request: u64,
     content_install_project: Option<String>,
-    curseforge_api_key_configured: bool,
-    curseforge_api_key_session: Option<String>,
     instance_isolated: bool,
     instance_loader_kind: Option<LoaderKind>,
     loader_kind: LoaderKind,
@@ -517,7 +512,6 @@ impl LauncherApp {
                 "可选：自定义 Azure 应用客户端 ID",
                 settings.msa_client_id.as_deref().unwrap_or(""),
             ),
-            curseforge_api_key: password_input(window, cx, "CurseForge API Key"),
             concurrency: text_input(
                 window,
                 cx,
@@ -531,7 +525,6 @@ impl LauncherApp {
             .map(|instance| instance.id.clone());
         let theme = settings.theme;
         let onboarding_open = !settings.onboarding_completed;
-        let curseforge_api_key_configured = services.curseforge().has_api_key();
         apply_theme(theme, Some(window), cx);
         let warmup_services = services.clone();
         let warmup_tx = event_tx.clone();
@@ -563,7 +556,6 @@ impl LauncherApp {
             versions_loaded: false,
             versions_loading: false,
             show_snapshots: false,
-            content_search_mode: ContentSearchMode::Merged,
             content_kind: ContentKind::Mod,
             content_results: Vec::new(),
             content_warnings: Vec::new(),
@@ -572,8 +564,6 @@ impl LauncherApp {
             content_loading: false,
             content_search_request: 0,
             content_install_project: None,
-            curseforge_api_key_configured,
-            curseforge_api_key_session: None,
             instance_isolated: true,
             instance_loader_kind: None,
             loader_kind: LoaderKind::Fabric,
@@ -894,14 +884,10 @@ impl LauncherApp {
             }
             UiEvent::ContentSearchFinished {
                 request_id,
-                mode,
                 kind,
                 result,
             } => {
-                if request_id == self.content_search_request
-                    && mode == self.content_search_mode
-                    && kind == self.content_kind
-                {
+                if request_id == self.content_search_request && kind == self.content_kind {
                     self.content_loading = false;
                     match result {
                         Ok(search) => {
@@ -917,17 +903,14 @@ impl LauncherApp {
                         }
                         Err(TaskError::Cancelled) => {
                             self.content_warnings.clear();
-                            self.set_notice(
-                                NoticeKind::Info,
-                                format!("{} 搜索已取消", mode.label()),
-                            );
+                            self.set_notice(NoticeKind::Info, "Modrinth 搜索已取消");
                         }
                         Err(TaskError::Message(error)) => {
                             self.content_loaded = false;
                             self.content_warnings.clear();
                             self.set_notice(
                                 NoticeKind::Error,
-                                format!("{} 搜索失败：{error}", mode.label()),
+                                format!("Modrinth 搜索失败：{error}"),
                             );
                         }
                     }
@@ -1613,18 +1596,7 @@ impl LauncherApp {
             return;
         }
         let query = input_value(&self.inputs.content_search, cx);
-        let mode = self.content_search_mode;
         let kind = self.content_kind;
-        let curseforge_enabled = self.curseforge_api_key_configured;
-        if mode == ContentSearchMode::CurseForge && !curseforge_enabled {
-            self.invalidate_content_search();
-            self.set_notice(
-                NoticeKind::Error,
-                "尚未配置 CurseForge API Key，请先在设置页填写并保存",
-            );
-            cx.notify();
-            return;
-        }
         let target = self.selected_content_target();
         let minecraft_version = target.as_ref().map(|(_, version, _)| version.clone());
         let loader = target.as_ref().map(|(_, _, loader)| loader.clone());
@@ -1639,101 +1611,23 @@ impl LauncherApp {
         let services = self.services.clone();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let result = match mode {
-                ContentSearchMode::Merged => {
-                    if curseforge_enabled {
-                        let (modrinth_result, curseforge_result) = tokio::join!(
-                            services.modrinth().search(
-                                &query,
-                                kind,
-                                minecraft_version.as_deref(),
-                                loader.as_deref(),
-                            ),
-                            services.curseforge().search(
-                                &query,
-                                kind,
-                                minecraft_version.as_deref(),
-                                loader.as_deref(),
-                            )
-                        );
-                        match modrinth_result {
-                            Ok(modrinth) => {
-                                let mut warnings = Vec::new();
-                                let curseforge = match curseforge_result {
-                                    Ok(curseforge) => Some(curseforge),
-                                    Err(error) => {
-                                        warnings.push(format!("CurseForge 搜索失败：{error}"));
-                                        None
-                                    }
-                                };
-                                Ok(merge_content_results(modrinth, curseforge, warnings))
-                            }
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        services
-                            .modrinth()
-                            .search(
-                                &query,
-                                kind,
-                                minecraft_version.as_deref(),
-                                loader.as_deref(),
-                            )
-                            .await
-                            .map(|modrinth| {
-                                merge_content_results(
-                                    modrinth,
-                                    None,
-                                    vec!["未配置 CurseForge API Key，自动合并当前仅显示 Modrinth 结果".into()],
-                                )
-                            })
-                    }
-                }
-                ContentSearchMode::Modrinth => {
-                    services
-                        .modrinth()
-                        .search(
-                            &query,
-                            kind,
-                            minecraft_version.as_deref(),
-                            loader.as_deref(),
-                        )
-                        .await
-                }
-                ContentSearchMode::CurseForge => {
-                    services
-                        .curseforge()
-                        .search(
-                            &query,
-                            kind,
-                            minecraft_version.as_deref(),
-                            loader.as_deref(),
-                        )
-                        .await
-                }
-            }
-            .map_err(|error| TaskError::Message(error.to_string()));
+            let result = services
+                .modrinth()
+                .search(
+                    &query,
+                    kind,
+                    minecraft_version.as_deref(),
+                    loader.as_deref(),
+                )
+                .await
+                .map_err(|error| TaskError::Message(error.to_string()));
             let _ = tx.send(UiEvent::ContentSearchFinished {
                 request_id,
-                mode,
                 kind,
                 result,
             });
         });
         cx.notify();
-    }
-
-    fn set_content_search_mode(&mut self, mode: ContentSearchMode, cx: &mut Context<Self>) {
-        if self.content_search_mode == mode {
-            return;
-        }
-        self.content_search_mode = mode;
-        self.content_results.clear();
-        self.content_total_hits = 0;
-        self.content_warnings.clear();
-        self.content_loaded = false;
-        self.content_search_request = self.content_search_request.wrapping_add(1);
-        self.search_content(cx);
     }
 
     fn set_content_kind(&mut self, kind: ContentKind, cx: &mut Context<Self>) {
@@ -1761,20 +1655,12 @@ impl LauncherApp {
         if !project.downloadable {
             self.set_notice(
                 NoticeKind::Error,
-                "该内容的作者未允许 CurseForge 第三方分发，无法在启动器中下载",
+                "该内容当前不可直接下载，启动器不会绕过作者的分发许可",
             );
             cx.notify();
             return;
         }
         let source = project.source;
-        if source == ContentSource::CurseForge && !self.curseforge_api_key_configured {
-            self.set_notice(
-                NoticeKind::Error,
-                "尚未配置 CurseForge API Key，请先在设置页填写并保存",
-            );
-            cx.notify();
-            return;
-        }
         let Some((record, minecraft_version, loader)) = self.selected_content_target() else {
             let message = match self
                 .selected_instance_id
@@ -2753,14 +2639,8 @@ impl LauncherApp {
         self.inputs.java_path.update(cx, |state, cx| {
             state.set_value(java_text, window, cx);
         });
-        match LauncherServices::new_with_curseforge_api_key(
-            self.paths.clone(),
-            self.credentials.clone(),
-            &self.settings,
-            self.curseforge_api_key_session.as_deref(),
-        ) {
+        match LauncherServices::new(self.paths.clone(), self.credentials.clone(), &self.settings) {
             Ok(services) => {
-                self.curseforge_api_key_configured = services.curseforge().has_api_key();
                 self.services = services;
                 self.invalidate_content_search();
                 if needs_local_scan {
@@ -2773,106 +2653,6 @@ impl LauncherApp {
                 }
             }
             Err(error) => self.set_notice(NoticeKind::Error, format!("服务重建失败：{error}")),
-        }
-        cx.notify();
-    }
-
-    fn save_curseforge_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let api_key = input_value(&self.inputs.curseforge_api_key, cx);
-        if api_key.is_empty() {
-            self.set_notice(NoticeKind::Error, "请输入 CurseForge API Key");
-            cx.notify();
-            return;
-        }
-        if api_key.chars().any(char::is_whitespace) {
-            self.set_notice(NoticeKind::Error, "CurseForge API Key 不能包含空白字符");
-            cx.notify();
-            return;
-        }
-        let session_fallback = match self.credentials.set(CURSEFORGE_API_KEY_ENTRY, &api_key) {
-            Ok(()) => {
-                self.curseforge_api_key_session = None;
-                false
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to persist CurseForge API key");
-                self.curseforge_api_key_session = Some(api_key.clone());
-                true
-            }
-        };
-        match LauncherServices::new_with_curseforge_api_key(
-            self.paths.clone(),
-            self.credentials.clone(),
-            &self.settings,
-            self.curseforge_api_key_session.as_deref(),
-        ) {
-            Ok(services) => {
-                self.curseforge_api_key_configured = services.curseforge().has_api_key();
-                self.services = services;
-                self.invalidate_content_search();
-                self.inputs.curseforge_api_key.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
-                if session_fallback {
-                    self.set_notice(
-                        NoticeKind::Warning,
-                        "系统凭据库不可用；CurseForge API Key 仅在本次会话生效，关闭启动器后需要重新输入",
-                    );
-                } else {
-                    self.set_notice(NoticeKind::Success, "CurseForge API Key 已保存并应用");
-                }
-            }
-            Err(error) => {
-                self.set_notice(NoticeKind::Error, format!("服务重建失败：{error}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn clear_curseforge_api_key(&mut self, cx: &mut Context<Self>) {
-        let had_session_key = self.curseforge_api_key_session.take().is_some();
-        let delete_error = self.credentials.delete(CURSEFORGE_API_KEY_ENTRY).err();
-        if let Some(error) = &delete_error
-            && !had_session_key
-        {
-            self.set_notice(
-                NoticeKind::Error,
-                format!("CurseForge API Key 清除失败：{error}"),
-            );
-            cx.notify();
-            return;
-        }
-        match LauncherServices::new_with_curseforge_api_key(
-            self.paths.clone(),
-            self.credentials.clone(),
-            &self.settings,
-            None,
-        ) {
-            Ok(services) => {
-                self.curseforge_api_key_configured = services.curseforge().has_api_key();
-                self.services = services;
-                self.invalidate_content_search();
-                if let Some(error) = delete_error
-                    && had_session_key
-                {
-                    self.set_notice(
-                        NoticeKind::Warning,
-                        format!(
-                            "本次会话中的 CurseForge API Key 已清除，但系统凭据库操作失败：{error}"
-                        ),
-                    );
-                } else if self.curseforge_api_key_configured {
-                    self.set_notice(
-                        NoticeKind::Warning,
-                        "已清除凭据库中的 CurseForge API Key，但仍检测到 CURSEFORGE_API_KEY 环境变量",
-                    );
-                } else {
-                    self.set_notice(NoticeKind::Success, "CurseForge API Key 已清除");
-                }
-            }
-            Err(error) => {
-                self.set_notice(NoticeKind::Error, format!("服务重建失败：{error}"));
-            }
         }
         cx.notify();
     }
@@ -5150,32 +4930,6 @@ impl LauncherApp {
             .as_deref()
             .and_then(|id| self.instances.get(id));
 
-        let mode_index = match self.content_search_mode {
-            ContentSearchMode::Merged => 0usize,
-            ContentSearchMode::Modrinth => 1usize,
-            ContentSearchMode::CurseForge => 2usize,
-        };
-        let mode_choices = RadioGroup::horizontal("content-search-mode")
-            .gap_4()
-            .selected_index(Some(mode_index))
-            .disabled(self.content_loading || self.download.active)
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                this.set_content_search_mode(
-                    if *index == 0 {
-                        ContentSearchMode::Merged
-                    } else if *index == 1 {
-                        ContentSearchMode::Modrinth
-                    } else {
-                        ContentSearchMode::CurseForge
-                    },
-                    cx,
-                );
-            }))
-            .children([
-                Radio::new("content-mode-merged").label("自动合并"),
-                Radio::new("content-mode-modrinth").label("Modrinth"),
-                Radio::new("content-mode-curseforge").label("CurseForge"),
-            ]);
         let kind_index = match self.content_kind {
             ContentKind::Mod => 0usize,
             ContentKind::Modpack => 1usize,
@@ -5200,36 +4954,15 @@ impl LauncherApp {
             ]);
 
         let search_summary = if self.content_loading {
-            if self.content_search_mode == ContentSearchMode::Merged {
-                format!(
-                    "正在搜索并合并 Modrinth 与 CurseForge {}…",
-                    self.content_kind.label()
-                )
-            } else {
-                format!(
-                    "正在从 {} 获取{}…",
-                    self.content_search_mode.label(),
-                    self.content_kind.label()
-                )
-            }
+            format!("正在从 Modrinth 获取{}…", self.content_kind.label())
         } else if self.content_loaded {
             format!(
-                "{} 返回 {} 项，当前显示前 {} 项",
-                self.content_search_mode.label(),
+                "Modrinth 返回 {} 项，当前显示前 {} 项",
                 self.content_total_hits,
                 self.content_results.len()
             )
-        } else if self.content_search_mode == ContentSearchMode::CurseForge
-            && !self.curseforge_api_key_configured
-        {
-            "需要先在设置页配置 CurseForge API Key".into()
-        } else if self.content_search_mode == ContentSearchMode::Merged {
-            "合并搜索 Modrinth 与 CurseForge；GitHub / Discord、作者和项目名严格匹配的重复项优先使用 Modrinth".into()
         } else {
-            format!(
-                "从 {} 搜索并按当前实例的 Minecraft 版本与加载器筛选",
-                self.content_search_mode.label()
-            )
+            "从 Modrinth 搜索并按当前实例的 Minecraft 版本与加载器筛选".into()
         };
         let search_summary_color = if self.content_loading {
             primary
@@ -5240,12 +4973,7 @@ impl LauncherApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_bold()
-                            .child(self.content_search_mode.heading()),
-                    )
+                    .child(div().text_lg().font_bold().child("Modrinth 内容"))
                     .child(
                         div()
                             .text_sm()
@@ -5259,12 +4987,6 @@ impl LauncherApp {
                     .gap_4()
                     .items_end()
                     .flex_wrap()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(div().text_xs().child("搜索方式"))
-                            .child(mode_choices),
-                    )
                     .child(
                         v_flex()
                             .gap_2()
@@ -5400,28 +5122,19 @@ impl LauncherApp {
         }
 
         if !self.content_loading && !self.content_loaded {
-            let (title, detail) = if self.content_search_mode == ContentSearchMode::CurseForge
-                && !self.curseforge_api_key_configured
-            {
-                (
-                    "需要 CurseForge API Key".to_owned(),
-                    "在设置页填写并保存 CurseForge for Studios API Key 后，再返回此页搜索。"
-                        .to_owned(),
-                )
-            } else {
-                (
-                    "还没有搜索结果".to_owned(),
-                    "填写关键词后点击“搜索”，也可以直接搜索热门内容。".to_owned(),
-                )
-            };
             page = page.child(reveal(
                 "content-empty",
                 50,
                 Self::card(cx).child(
                     v_flex()
                         .gap_2()
-                        .child(div().font_bold().child(title))
-                        .child(div().text_sm().text_color(muted_fg).child(detail)),
+                        .child(div().font_bold().child("还没有搜索结果"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child("填写关键词后点击“搜索”，也可以直接搜索热门内容。"),
+                        ),
                 ),
             ));
         } else if !self.content_loading && self.content_results.is_empty() {
@@ -5457,9 +5170,11 @@ impl LauncherApp {
                             .iter()
                             .any(|candidate| candidate == version)
                     });
-                    let requires_curseforge_key = project.source == ContentSource::CurseForge
-                        && !self.curseforge_api_key_configured;
                     let avatar = first_visible_char(&project.title);
+                    let icon_url = project
+                        .icon_url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty());
                     let description = if project.description.trim().is_empty() {
                         "没有提供简介".to_owned()
                     } else {
@@ -5478,26 +5193,48 @@ impl LauncherApp {
                         .collect::<Vec<_>>();
                     let project_id = project.id.clone();
                     let install_project = project.clone();
+                    let mut project_icon = div()
+                        .relative()
+                        .size(px(56.))
+                        .flex_shrink_0()
+                        .rounded(px(12.))
+                        .overflow_hidden()
+                        .bg(muted)
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .rounded(px(12.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_lg()
+                                .font_bold()
+                                .child(avatar),
+                        );
+                    if let Some(icon_url) = icon_url {
+                        project_icon = project_icon.child(
+                            img(icon_url)
+                                .absolute()
+                                .size_full()
+                                .rounded(px(12.))
+                                .object_fit(ObjectFit::Cover),
+                        );
+                    }
+                    let project_icon = project_icon.child(
+                        div()
+                            .absolute()
+                            .size_full()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(border),
+                    );
                     let card = Self::card(cx).child(
                         h_flex()
                             .w_full()
                             .items_start()
                             .gap_4()
-                            .child(
-                                div()
-                                    .size(px(48.))
-                                    .flex_shrink_0()
-                                    .rounded(px(12.))
-                                    .bg(muted)
-                                    .border_1()
-                                    .border_color(border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_lg()
-                                    .font_bold()
-                                    .child(avatar),
-                            )
+                            .child(project_icon)
                             .child(
                                 v_flex()
                                     .min_w_0()
@@ -5543,12 +5280,7 @@ impl LauncherApp {
                                     .toolbar_action()
                                     .primary()
                                     .label("安装")
-                                    .disabled(
-                                        !can_install
-                                            || installing
-                                            || !project.downloadable
-                                            || requires_curseforge_key,
-                                    )
+                                    .disabled(!can_install || installing || !project.downloadable)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.install_content_project(install_project.clone(), cx)
                                     })),
@@ -5971,7 +5703,6 @@ impl LauncherApp {
         let muted_fg = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let success = cx.theme().success;
-        let warning = cx.theme().warning;
         let danger = cx.theme().danger;
         let border = cx.theme().border;
         let muted = cx.theme().muted;
@@ -6448,79 +6179,6 @@ impl LauncherApp {
             })
             .child(reveal("detected-java-list", 40, detected_java));
 
-        let (curseforge_key_state, curseforge_key_color, curseforge_key_hint) =
-            if self.curseforge_api_key_session.is_some() {
-                (
-                    "本次会话",
-                    warning,
-                    "系统凭据库不可用，密钥仅在本次启动器会话中生效。",
-                )
-            } else if self.curseforge_api_key_configured {
-                (
-                    "已配置",
-                    success,
-                    "密钥已从系统凭据库或 CURSEFORGE_API_KEY 环境变量读取；输入新值可替换。",
-                )
-            } else {
-                (
-                    "未配置",
-                    muted_fg,
-                    "填写 CurseForge for Studios API Key 后点击“保存密钥”。",
-                )
-            };
-        let curseforge_key_actions = h_flex()
-            .w_full()
-            .gap_4()
-            .items_end()
-            .flex_wrap()
-            .child(labeled_password_input(
-                "CurseForge API Key",
-                &self.inputs.curseforge_api_key,
-                360.,
-            ))
-            .child(
-                Button::new("settings-save-curseforge-key")
-                    .form_action()
-                    .primary()
-                    .label("保存密钥")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.save_curseforge_api_key(window, cx)),
-                    ),
-            )
-            .when(self.curseforge_api_key_configured, |row| {
-                row.child(
-                    Button::new("settings-clear-curseforge-key")
-                        .form_action()
-                        .danger()
-                        .label("清除密钥")
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_curseforge_api_key(cx))),
-                )
-            });
-        let curseforge_card = Self::card(cx)
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_lg().font_bold().child("CurseForge 内容源"))
-                    .child(div().text_sm().text_color(muted_fg).child(
-                        "CurseForge 官方 API 需要调用方自己的 API Key；密钥不会写入 settings.json。",
-                    )),
-            )
-            .child(curseforge_key_actions)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .flex_wrap()
-                    .child(status_badge(curseforge_key_state, curseforge_key_color))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(curseforge_key_hint),
-                    ),
-            );
-
         let info_card = Self::card(cx)
             .child(div().text_lg().font_bold().child("运行信息"))
             .child(v_flex().gap_4().children([
@@ -6579,8 +6237,7 @@ impl LauncherApp {
                     .gap_5()
                     .child(reveal("settings-main-card", 0, settings_card))
                     .child(reveal("settings-java-card", 40, java_tools_card))
-                    .child(reveal("settings-curseforge-card", 60, curseforge_card))
-                    .child(reveal("settings-info-card", 80, info_card)),
+                    .child(reveal("settings-info-card", 60, info_card)),
             )
             .into_any_element()
     }

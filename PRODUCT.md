@@ -12,7 +12,7 @@ adaptive
 
 ## Product Purpose
 
-Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraft Java Edition 原版正式版和快照版，支持安装 Fabric、Forge 与 NeoForge 加载器，并从 Modrinth 与 CurseForge 官方 API 安装兼容的模组和整合包。成功意味着用户能够清楚看到下载、校验和安装状态，并在失败、重启或网络异常后恢复，而不是面对不可解释的黑盒结果。
+Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraft Java Edition 原版正式版和快照版，支持安装 Fabric、Forge 与 NeoForge 加载器，当前界面从 Modrinth 官方 API 安装兼容的模组和整合包并显示项目图标；CurseForge 内核适配暂时保留但不在界面暴露。成功意味着用户能够清楚看到下载、校验和安装状态，并在失败、重启或网络异常后恢复，而不是面对不可解释的黑盒结果。
 
 ## Positioning
 
@@ -38,7 +38,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 信息架构按主任务排序：实例页先展示扫描摘要和实例列表，再提供创建、加载器与最近版本；内容搜索状态只在搜索卡片内单一呈现，不叠加全局横幅；顶部操作只显示当前页面相关动作，刷新版本仅在主页、实例与版本安装页出现，设置快捷入口不在设置页重复显示。
 - Microsoft 登录由系统浏览器完成；当前临时使用 Prism Launcher 的公开 Azure 公共客户端 ID 作为兼容默认值，登录页显示 Prism Launcher 属于正常情况。用户可在设置页填写自己的 Azure Client ID 覆盖，后续应替换为 Void Launcher 专属应用注册。
 - 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
-- 内容源只信任 Modrinth 与 CurseForge 官方 API；源选择、CurseForge API Key 缺失、权限不足和作者禁止分发都必须显式呈现，不静默切换来源。
+- 内容源只信任官方 API；当前界面固定使用 Modrinth，不显示来源切换、CurseForge 入口或 CurseForge API Key 设置。CurseForge 内核模块保留，但不在界面中静默启用或作为回退来源。
 - 镜像下载失败后切换 Mojang 官方源时，界面必须明确提示并记录在任务信息中，禁止静默回退。
 - 实例可由用户手动安装、修复和启动；不同游戏目录可并行运行，同一共享目录同一时间只允许一个运行进程。
 - 实例页提供模组加载器安装卡片：用户选择当前实例与 Fabric / Forge / NeoForge，可填写指定版本或留空选择最新稳定版；原版缺失时先安装对应 Minecraft 版本，安装完成后才切换实例版本绑定。创建并安装实例时也可直接选择原版 / Fabric / Forge / NeoForge 与可选加载器版本，在同一任务中顺序完成原版与加载器安装。Forge 与 NeoForge 的官方安装器只在临时 stage 目录运行，不写用户真实 `launcher_profiles.json`，取消会终止安装器进程树并保持原实例绑定不变。
@@ -52,12 +52,11 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
 - 支持任务中心：下载与安装、Java 下载、全盘 Java 扫描、游戏启动和运行状态集中在独立页面；顶部以圆形进度环聚合总进度、百分比与字节数；任务中心可直接暂停 / 继续 / 取消下载、停止 Java 扫描或停止游戏进程，并按类别显示本次会话最近任务结果。
 - 支持 SHA-1 / SHA-256 / SHA-512 强制校验；CurseForge 旧文件仅在未提供 SHA-1 时使用官方返回的 MD5 回退校验，`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退保持统一。
-- 支持 Modrinth 模组与整合包搜索、兼容版本筛选和安装：模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，复用统一多线程下载队列、哈希校验、暂停、继续与取消。
-- 支持 CurseForge 官方 API 的模组与整合包搜索、安装：使用用户提供的 CurseForge for Studios API Key，解析 `.zip` 整合包根目录 `manifest.json`，批量查询文件元数据、下载必需文件并安全解压 `overrides`；作者禁止第三方分发的文件明确报错。
-- 默认使用“自动合并”搜索同时查询 Modrinth 与 CurseForge：仅当项目名与作者在规范化大小写和空白后严格匹配，并且 GitHub 仓库或 Discord 服务器至少有一个明确匹配时才视为重复项；重复项内部保留 Modrinth 为主下载源但按正常条目显示，不增加合并标注，CurseForge 缺少 Key 或请求失败时显式提示并保留 Modrinth 结果。
+- 支持 Modrinth 模组与整合包搜索、兼容版本筛选和安装：模组与整合包卡片显示 Modrinth 项目图标，远程图片加载失败或缺少图标时退回首字符；模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，复用统一多线程下载队列、哈希校验、暂停、继续与取消。
+- 内核保留 CurseForge 官方 API 的模组与整合包搜索、安装适配、图标映射、自动合并与相关测试，但当前界面暂时移除 CurseForge 入口、API Key 设置和合并结果展示，避免向用户暴露尚未启用的内容源。
 - 内容安装只作用于当前选中的 Fabric / Forge / NeoForge / Quilt 实例，安装前校验 Minecraft 版本与加载器依赖；实例运行或独占锁被占用时拒绝写入，不触碰其他实例或未选中的游戏目录。
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现、用户手动指定 Java、全盘扫描 Java，以及按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载并安装 JDK。
-- 账户令牌与 CurseForge API Key 写入系统凭据库；凭据库不可用时只保留当前会话，不写明文，也支持 `CURSEFORGE_API_KEY` 环境变量。
+- 账户令牌与后端保留的 CurseForge API Key 写入系统凭据库；凭据库不可用时只保留当前会话，不写明文，也支持 `CURSEFORGE_API_KEY` 环境变量；当前界面不提供 CurseForge Key 配置入口。
 - 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
 - 离线账户支持设置玩家名与 64×64 / 64×32 PNG 皮肤；启动时生成并启用启动器拥有的本地资源包，不上传皮肤文件，切换账户或清除皮肤时移除该资源包条目。
 - 支持扫描并导入所选根目录下的本机已有版本；兼容 HMCL/PCL 常见的 `<版本>-natives` 目录，缺失 natives 时从现有依赖库安全解压，不改写版本 JSON 或已有存档。
@@ -66,9 +65,9 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 
 首版明确边界：
 
-- Quilt 加载器本体的下载安装不在当前范围内；启动器仍会识别并按本机现有元数据启动已有 Quilt 实例，也可向其中安装兼容的 Modrinth 或 CurseForge 模组与整合包，缺少运行文件时明确报错。
+- Quilt 加载器本体的下载安装不在当前范围内；启动器仍会识别并按本机现有元数据启动已有 Quilt 实例，也可向其中安装兼容的 Modrinth 模组与整合包，缺少运行文件时明确报错。
 - `old_beta` 与 `old_alpha` 旧版本不在首版范围内。
-- 首版不包含启动器自更新、新闻流与遥测；内容源只接 Modrinth 与 CurseForge 官方 API，不硬编码 CurseForge API Key，也不在内容源之间静默回退。
+- 首版不包含启动器自更新、新闻流与遥测；界面内容源暂时只接 Modrinth 官方 API，CurseForge 后端实现保留但暂不暴露，也不在内容源之间静默回退。
 - 不提供动态插件 ABI；扩展点保持为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
 - 非 HTTPS 地址只允许本机回环开发用途。
 - 真实正版账户端到端启动使用临时 Prism Launcher 客户端 ID 或用户自定义 Azure Client ID，并依赖用户提供真实 Microsoft 账户；上线前应替换为 Void Launcher 专属应用注册。

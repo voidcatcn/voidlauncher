@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod remote_http;
 
 use std::sync::Arc;
 
@@ -83,15 +84,20 @@ fn main() {
         app_lock,
     };
 
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
-        gpui_kit::init(cx);
-        let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
-            ..Default::default()
-        };
-        gpui_kit::open_window(window_options, cx, move |window, cx| {
-            cx.new(|cx| LauncherApp::new(bootstrap, window, cx))
-        })
-        .detach_and_log_err(cx);
-    });
+    let http_client = remote_http::new_client(runtime.handle().clone())
+        .expect("failed to initialize remote HTTP client");
+    gpui_kit::application()
+        .with_assets(Assets)
+        .with_http_client(http_client)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
+                ..Default::default()
+            };
+            gpui_kit::open_window(window_options, cx, move |window, cx| {
+                cx.new(|cx| LauncherApp::new(bootstrap, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
 }

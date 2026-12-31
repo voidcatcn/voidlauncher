@@ -268,6 +268,8 @@ struct CfMod {
     id: u64,
     name: String,
     #[serde(default)]
+    logo: Option<CfModLogo>,
+    #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
     download_count: u64,
@@ -281,6 +283,15 @@ struct CfMod {
     latest_files_indexes: Vec<CfFileIndex>,
     #[serde(default)]
     links: CfModLinks,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CfModLogo {
+    #[serde(default)]
+    thumbnail_url: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -471,6 +482,10 @@ impl CurseForgeService {
                     id: project.id.to_string(),
                     source: ContentSource::CurseForge,
                     title: project.name,
+                    icon_url: project
+                        .logo
+                        .and_then(|logo| logo.thumbnail_url.or(logo.url))
+                        .filter(|value| !value.trim().is_empty()),
                     description: project.summary.unwrap_or_default(),
                     author,
                     authors: author_names,

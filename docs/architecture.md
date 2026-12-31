@@ -2,7 +2,7 @@
 
 ## 目标
 
-Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java Edition 启动器。当前支持原版正式版与快照版、Fabric / Forge / NeoForge 加载器安装启动，以及 Modrinth 与 CurseForge 模组和整合包下载，同时保留镜像与认证扩展点。
+Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java Edition 启动器。当前支持原版正式版与快照版、Fabric / Forge / NeoForge 加载器安装启动，以及界面中的 Modrinth 模组和整合包下载与项目图标展示；CurseForge 内核适配暂时保留但不在界面暴露，同时保留镜像与认证扩展点。
 
 ## 核心原则
 
@@ -11,7 +11,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 安装采用 `Plan -> Execute -> Verify`，所有不可变内容进入共享缓存并按哈希去重。
 - 下载采用全局连接预算、文件级并行与大文件 HTTP Range 分片。
 - UI 只通过 `launcher-core` 门面访问内核，GPUI 主线程不执行阻塞 I/O。
-- 账户令牌与 CurseForge API Key 只进入系统凭据库；密钥环不可用时降级为会话内保存。
+- 账户令牌与后端保留的 CurseForge API Key 只进入系统凭据库；密钥环不可用时降级为会话内保存。
 
 ## Cargo 工作区
 
@@ -29,7 +29,7 @@ Void Launcher 是一个使用 Rust、GPUI 与 gpui-kit 构建的 Minecraft Java 
 - 下载：文件级并行；文件 `>= 16 MiB` 时尝试 `8 MiB` 分片，单文件最多 `4` 并发，全局默认 `8` 连接；服务端不支持 Range 时降级单流。
 - 下载源：元数据只信官方；镜像只重写具有可信哈希的文件；回退官方源必须显式告警，禁止静默切换。
 - 加载器：Fabric 通过官方 Meta API 获取 profile、依赖和 sidecar 校验值；Forge / NeoForge 通过官方 Maven 元数据下载并校验 installer JAR，再在临时 stage 目录运行 `--installClient` 安装器。创建实例时可在同一任务中顺序安装原版与所选加载器，已有实例也可在实例页单独安装或切换。安装前持有实例游戏目录独占锁；只导入加载器版本 JSON 与 `libraries`，继承父原版的下载、日志、运行时与 Java 版本信息；取消会终止安装器进程树。
-- 内容：接 Modrinth 与 CurseForge 官方 API，支持模组、`.mrpack` 与 CurseForge 整合包；默认自动合并两个来源，项目名与作者严格匹配且 GitHub / Discord 链接明确匹配时去重，优先保留 Modrinth 下载项。按当前实例的 Minecraft 版本与加载器筛选，复用统一下载队列与校验，写入前获取实例游戏目录独占锁。CurseForge API Key 由用户配置并写入系统凭据库，缺失或无效时明确报错。
+- 内容：界面当前固定使用 Modrinth 官方 API，支持模组、`.mrpack` 与项目图标展示；远程图片经共享 Tokio 运行时的 Reqwest HTTP 桥加载，缺图或加载失败时退回首字符。按当前实例的 Minecraft 版本与加载器筛选，复用统一下载队列与校验，写入前获取实例游戏目录独占锁。CurseForge 的搜索、安装、图标映射、自动合并与 API Key 后台实现保留在 `launcher-core`，但界面暂时移除入口与设置。
 - 续传：`.part` + sidecar，可跨重启续传，支持暂停、继续、取消与重试。
 - Java：优先 Mojang 托管 Runtime，同时发现系统 Java；需要 Java 17 的版本在缺少 Java 17 时回退 Java 21；设置页允许用户选择或输入 Java 可执行文件/主目录、全盘扫描本地固定磁盘，并可按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载 JDK，回退必须显式告警。
 - 任务中心：UI 从统一任务状态派生下载安装、Java 下载、Java 扫描、游戏启动准备与运行中任务，聚合当前可量化下载的总字节进度并以 `ProgressCircle` 显示圆形总进度环；安装器、扫描与启动等不可量化阶段显示旋转环与“总进度 —”而非误报 100%。任务中心不提供独立导航项；侧边栏底部用可点击的任务卡片替换原账户摘要，左侧显示圆形总进度环，右侧显示“任务”与进行中数量，整张卡片是唯一入口，并在当前页为任务中心时使用与 `SidebarMenuItem` 相同的 `sidebar_accent` / `sidebar_accent_foreground` 选中态。复用既有取消 / 暂停 / 停止控制；完成、取消、失败事件写入本次会话的任务历史，历史不落盘。
