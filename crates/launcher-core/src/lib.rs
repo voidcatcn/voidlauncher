@@ -12,8 +12,10 @@ pub mod loader;
 pub mod model;
 pub mod modrinth;
 pub mod network;
+pub mod optifine;
 pub mod rules;
 pub mod services;
+pub mod shader_loader;
 pub mod skin;
 pub mod storage;
 
@@ -48,7 +50,12 @@ pub use modrinth::{
     ModrinthService, normalize_modrinth_loader, resolve_instance_minecraft_version,
 };
 pub use network::{Endpoints, NetworkService};
+pub use optifine::download_optifine_jar;
 pub use services::LauncherServices;
+pub use shader_loader::{
+    DetectedShaderLoader, ShaderLoaderInspection, ShaderLoaderRequirement, inspect_shader_loader,
+    required_shader_loader,
+};
 pub use storage::{
     AccountKind, AccountRecord, AccountsFile, GameDirectoryMode, InstanceRecord, InstanceSource,
     InstancesFile, LauncherSettings, ThemePreference, load_accounts, load_instances, load_settings,

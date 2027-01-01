@@ -27,8 +27,9 @@ use launcher_core::{
     GameDirectoryMode, GameStatus, InstallRequest, InstalledLoader, InstalledVersion,
     InstanceRecord, InstanceSource, InstancesFile, JavaDownloadEvent, JavaDownloadSource,
     JavaDownloader, LaunchOptions, LaunchService, LauncherServices, LoaderInstallRequest,
-    LoaderKind, LocalVersion, RunningGame, ThemePreference, VersionManifest, VersionSummary,
-    discover_local_versions, effective_microsoft_client_id, normalize_modrinth_loader,
+    LoaderKind, LocalVersion, RunningGame, ShaderLoaderRequirement, ThemePreference,
+    VersionManifest, VersionSummary, discover_local_versions, download_optifine_jar,
+    effective_microsoft_client_id, inspect_shader_loader, normalize_modrinth_loader,
     resolve_instance_minecraft_version, save_accounts, save_instances, save_settings, skin,
     split_arguments,
 };
@@ -117,6 +118,7 @@ trait AppButtonSize {
     fn toolbar_action(self) -> Self;
     fn form_action(self) -> Self;
     fn compact_action(self) -> Self;
+    fn dialog_action(self) -> Self;
     fn inline_action(self) -> Self;
     fn inline_toolbar_action(self) -> Self;
 }
@@ -144,6 +146,10 @@ impl AppButtonSize for Button {
 
     fn compact_action(self) -> Self {
         self.h(px(30.)).w(px(96.))
+    }
+
+    fn dialog_action(self) -> Self {
+        self.h(px(34.)).w(px(176.))
     }
 
     fn inline_action(self) -> Self {
@@ -180,6 +186,15 @@ struct DownloadUi {
     task_label: String,
     recent: Vec<String>,
     last_progress_notify: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct PendingShaderInstall {
+    project: ContentProject,
+    instance_id: String,
+    instance_name: String,
+    minecraft_version: String,
+    requirement: ShaderLoaderRequirement,
 }
 
 enum TaskError {
@@ -364,6 +379,7 @@ pub struct LauncherApp {
     pending_minecraft_root: Option<PathBuf>,
     pending_java_path: Option<PathBuf>,
     pending_offline_skin: Option<PathBuf>,
+    pending_shader_install: Option<PendingShaderInstall>,
     java_installations: Vec<JavaInstallation>,
     java_scan_running: bool,
     java_scan_completed: bool,
@@ -577,6 +593,7 @@ impl LauncherApp {
             pending_minecraft_root: None,
             pending_java_path: None,
             pending_offline_skin: None,
+            pending_shader_install: None,
             java_installations: Vec::new(),
             java_scan_running: true,
             java_scan_completed: false,
@@ -1660,6 +1677,15 @@ impl LauncherApp {
     }
 
     fn install_content_project(&mut self, project: ContentProject, cx: &mut Context<Self>) {
+        self.install_content_project_with_options(project, false, cx);
+    }
+
+    fn install_content_project_with_options(
+        &mut self,
+        project: ContentProject,
+        bypass_shader_loader_check: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.download.active {
             self.set_notice(
                 NoticeKind::Error,
@@ -1711,6 +1737,26 @@ impl LauncherApp {
             );
             cx.notify();
             return;
+        }
+        if kind == ContentKind::Shader
+            && !bypass_shader_loader_check
+            && !record.skip_shader_loader_check
+        {
+            let layout =
+                ContentLayout::isolated(record.content_root.clone(), record.game_dir.clone());
+            let inspection = inspect_shader_loader(&layout, &minecraft_version, &record.version_id);
+            if !inspection.has_loader() {
+                self.pending_shader_install = Some(PendingShaderInstall {
+                    project,
+                    instance_id: record.id,
+                    instance_name: record.name,
+                    minecraft_version,
+                    requirement: inspection.requirement,
+                });
+                self.notice = None;
+                cx.notify();
+                return;
+            }
         }
 
         let project_id = project.id.clone();
@@ -1807,6 +1853,338 @@ impl LauncherApp {
         cx.notify();
     }
 
+    fn confirm_pending_shader_install(
+        &mut self,
+        remember_unknown_loader: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_shader_install.take() else {
+            return;
+        };
+        if remember_unknown_loader {
+            let Some(index) = self
+                .instances
+                .instances
+                .iter()
+                .position(|instance| instance.id == pending.instance_id)
+            else {
+                self.set_notice(NoticeKind::Error, "找不到要安装光影的实例");
+                cx.notify();
+                return;
+            };
+            let previous = self.instances.instances[index].skip_shader_loader_check;
+            self.instances.instances[index].skip_shader_loader_check = true;
+            if let Err(error) = save_instances(self.paths.instances_file(), &self.instances) {
+                self.instances.instances[index].skip_shader_loader_check = previous;
+                self.pending_shader_install = Some(pending);
+                self.set_notice(NoticeKind::Error, format!("保存实例设置失败：{error}"));
+                cx.notify();
+                return;
+            }
+        }
+        self.install_content_project_with_options(pending.project, true, cx);
+    }
+
+    fn install_pending_shader_loader(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_shader_install.take() else {
+            return;
+        };
+        if self.download.active {
+            self.pending_shader_install = Some(pending);
+            self.set_notice(
+                NoticeKind::Error,
+                "已有下载任务正在进行，请先等待、暂停或取消",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(record) = self.instances.get(&pending.instance_id).cloned() else {
+            self.set_notice(NoticeKind::Error, "找不到要安装光影的实例");
+            cx.notify();
+            return;
+        };
+        let instance_loader = record
+            .loader
+            .as_deref()
+            .and_then(normalize_modrinth_loader)
+            .map(ToOwned::to_owned);
+        let requires_forge = pending.requirement == ShaderLoaderRequirement::OptiFine;
+        if requires_forge && instance_loader.as_deref() != Some("forge") {
+            self.set_notice(
+                NoticeKind::Error,
+                "Minecraft 1.14 以下自动安装 OptiFine 需要 Forge 实例，请先安装 Forge 后重试",
+            );
+            cx.notify();
+            return;
+        }
+        if !requires_forge && instance_loader.is_none() {
+            self.set_notice(
+                NoticeKind::Error,
+                "当前实例没有 Fabric、Forge、NeoForge 或 Quilt 加载器，无法自动安装 Sodium + Iris",
+            );
+            cx.notify();
+            return;
+        }
+
+        let request_loader = instance_loader.unwrap_or_default();
+        let project_id = pending.project.id.clone();
+        let project_title = pending.project.title.clone();
+        let loader_label = pending.requirement.label();
+        let control = DownloadControl::new();
+        self.content_install_project = Some(project_id.clone());
+        self.download = DownloadUi {
+            active: true,
+            paused: false,
+            cancelling: false,
+            control: Some(control.clone()),
+            progress: DownloadProgress::default(),
+            stage: None,
+            task_label: format!("光影加载器与光影 · {project_title}"),
+            recent: Vec::new(),
+            last_progress_notify: None,
+        };
+        self.set_notice(
+            NoticeKind::Info,
+            format!("正在安装 {loader_label} 并准备安装光影…"),
+        );
+        let services = self.services.clone();
+        let tx = self.event_tx.clone();
+        let layout = ContentLayout::isolated(record.content_root, record.game_dir);
+        self.runtime.spawn(async move {
+            let (download_tx, mut download_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+            let forward_tx = tx.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = download_rx.recv().await {
+                    let _ = forward_tx.send(UiEvent::Download(event));
+                }
+            });
+            let result = async {
+                let loader_files = match pending.requirement {
+                    ShaderLoaderRequirement::SodiumIris => {
+                        services
+                            .modrinth()
+                            .install_mod(
+                                ContentInstallRequest {
+                                    project_id: "AANobbMI".into(),
+                                    project_title: "Sodium".into(),
+                                    layout: layout.clone(),
+                                    minecraft_version: pending.minecraft_version.clone(),
+                                    loader: request_loader.clone(),
+                                },
+                                control.clone(),
+                                Some(download_tx.clone()),
+                            )
+                            .await?;
+                        services
+                            .modrinth()
+                            .install_mod(
+                                ContentInstallRequest {
+                                    project_id: "YL57xq9U".into(),
+                                    project_title: "Iris Shaders".into(),
+                                    layout: layout.clone(),
+                                    minecraft_version: pending.minecraft_version.clone(),
+                                    loader: request_loader.clone(),
+                                },
+                                control.clone(),
+                                Some(download_tx.clone()),
+                            )
+                            .await?;
+                        2usize
+                    }
+                    ShaderLoaderRequirement::OptiFine => {
+                        download_optifine_jar(
+                            services.network(),
+                            &layout,
+                            &pending.minecraft_version,
+                            control.clone(),
+                            Some(download_tx.clone()),
+                        )
+                        .await?;
+                        1usize
+                    }
+                };
+
+                let mut outcome = services
+                    .modrinth()
+                    .install_shader(
+                        ContentInstallRequest {
+                            project_id: pending.project.id,
+                            project_title: pending.project.title,
+                            layout,
+                            minecraft_version: pending.minecraft_version,
+                            loader: request_loader,
+                        },
+                        control,
+                        Some(download_tx),
+                    )
+                    .await?;
+                outcome.downloaded_files = outcome.downloaded_files.saturating_add(loader_files);
+                Ok::<ContentInstallOutcome, CoreError>(outcome)
+            }
+            .await
+            .map_err(|error| match error {
+                CoreError::Cancelled => TaskError::Cancelled,
+                other => TaskError::Message(other.to_string()),
+            });
+            forward.abort();
+            let _ = tx.send(UiEvent::ContentInstallFinished { project_id, result });
+        });
+        cx.notify();
+    }
+
+    fn render_shader_loader_dialog(
+        &self,
+        pending: &PendingShaderInstall,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let project_title = pending.project.title.clone();
+        let instance_name = pending.instance_name.clone();
+        let minecraft_version = pending.minecraft_version.clone();
+        let required_loader = pending.requirement.label();
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .bg(gpui::black().opacity(0.38))
+            .occlude()
+            .child(
+                Self::panel(cx)
+                    .id("shader-loader-dialog")
+                    .w(px(680.))
+                    .gap_5()
+                    .p_6()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(44.))
+                                    .flex_shrink_0()
+                                    .rounded(px(12.))
+                                    .bg(warning.opacity(0.12))
+                                    .border_1()
+                                    .border_color(warning.opacity(0.35))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_lg()
+                                    .font_bold()
+                                    .text_color(warning)
+                                    .child("!"),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_bold()
+                                            .child("未检测到光影加载器"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(muted_fg)
+                                            .child(format!("即将安装：{project_title}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                div().text_sm().child(format!(
+                                    "实例“{instance_name}”没有检测到可用的光影加载器。光影包需要加载器才能正常加载。",
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(muted)
+                                    .px_4()
+                                    .py_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .child("当前版本推荐"),
+                                            )
+                                            .child(
+                                                div().text_sm().font_bold().child(format!(
+                                                    "Minecraft {minecraft_version} · {required_loader}"
+                                                )),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div().text_xs().text_color(muted_fg).child(
+                                    "会识别 Sodium + Iris、Embeddium + Oculus、Rubidium + Oculus，以及旧版本的 OptiFine 与 ShadersMod。",
+                                ),
+                            )
+                            .child(
+                                div().text_xs().text_color(muted_fg).child(
+                                    "现在安装会自动获取推荐加载器并继续安装光影；若实例缺少兼容的模组加载器，会提示先安装。",
+                                ),
+                            )
+                            .child(
+                                div().text_xs().text_color(muted_fg).child(
+                                    "“我有未知的光影加载器”会记住到当前实例，之后不再提示；“仍要安装”只继续本次，下次仍会提示。",
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .justify_end()
+                            .flex_wrap()
+                            .child(
+                                Button::new("shader-loader-install-anyway")
+                                    .dialog_action()
+                                    .ghost()
+                                    .label("仍要安装")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_pending_shader_install(false, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("shader-loader-unknown")
+                                    .dialog_action()
+                                    .secondary()
+                                    .label("我有未知的光影加载器")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_pending_shader_install(true, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("shader-loader-install-now")
+                                    .dialog_action()
+                                    .primary()
+                                    .label("现在安装")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_pending_shader_loader(cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn create_and_install(&mut self, cx: &mut Context<Self>) {
         let version_id = input_value(&self.inputs.version_id, cx);
         if version_id.is_empty() {
@@ -1864,6 +2242,7 @@ impl LauncherApp {
             source: InstanceSource::Managed,
             loader: None,
             favorite: false,
+            skip_shader_loader_check: false,
         };
         let loader = self.instance_loader_kind.map(|kind| {
             let version = input_value(&self.inputs.instance_loader_version, cx);
@@ -6303,21 +6682,26 @@ impl LauncherApp {
         let sidebar = self.render_sidebar(cx);
         let header = self.render_header(cx);
         let page = self.render_page(cx);
-        h_flex()
-            .size_full()
-            .bg(background)
-            .text_color(foreground)
-            .child(sidebar)
-            .child(
-                v_flex()
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
-                    .child(header)
-                    .when_some(notice, |column, notice| column.child(notice))
-                    .child(div().flex_1().min_h_0().child(page)),
-            )
-            .into_any_element()
+        let mut root = div().relative().size_full().child(
+            h_flex()
+                .size_full()
+                .bg(background)
+                .text_color(foreground)
+                .child(sidebar)
+                .child(
+                    v_flex()
+                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .child(header)
+                        .when_some(notice, |column, notice| column.child(notice))
+                        .child(div().flex_1().min_h_0().child(page)),
+                ),
+        );
+        if let Some(pending) = self.pending_shader_install.clone() {
+            root = root.child(self.render_shader_loader_dialog(&pending, cx));
+        }
+        root.into_any_element()
     }
 
     fn render_onboarding(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -6788,6 +7172,7 @@ fn merge_discovered_instances(
             source: InstanceSource::Local,
             loader,
             favorite: false,
+            skip_shader_loader_check: false,
         });
     }
 

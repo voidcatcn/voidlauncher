@@ -225,6 +225,8 @@ pub struct InstanceRecord {
     pub loader: Option<String>,
     #[serde(default)]
     pub favorite: bool,
+    #[serde(default)]
+    pub skip_shader_loader_check: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,10 +385,13 @@ mod tests {
         .expect("write legacy instances");
         let mut instances = load_instances(&path).expect("load legacy instances");
         assert!(!instances.instances[0].favorite);
+        assert!(!instances.instances[0].skip_shader_loader_check);
 
         instances.instances[0].favorite = true;
+        instances.instances[0].skip_shader_loader_check = true;
         save_instances(&path, &instances).expect("save favorite");
         let reloaded = load_instances(&path).expect("reload instances");
         assert!(reloaded.instances[0].favorite);
+        assert!(reloaded.instances[0].skip_shader_loader_check);
     }
 }

@@ -39,6 +39,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - Microsoft 登录由系统浏览器完成；当前临时使用 Prism Launcher 的公开 Azure 公共客户端 ID 作为兼容默认值，登录页显示 Prism Launcher 属于正常情况。用户可在设置页填写自己的 Azure Client ID 覆盖，后续应替换为 Void Launcher 专属应用注册。
 - 版本元数据只信任 Mojang 官方来源；可选 BMCLAPI 或自定义镜像只重写具有可信校验和的文件。
 - 内容源只信任官方 API；当前界面固定使用 Modrinth，不显示来源切换、CurseForge 入口或 CurseForge API Key 设置。CurseForge 内核模块保留，但不在界面中静默启用或作为回退来源。
+- 安装光影前会检查目标实例的游戏目录与版本元数据：Minecraft 1.14+ 按 Sodium + Iris 判断，同时识别 Embeddium + Oculus、Rubidium + Oculus；1.14 以下按 OptiFine 判断，同时识别 ShadersMod。未检测到时必须弹出三选项提示：主按钮“现在安装”自动安装当前版本推荐加载器（1.14+ 为 Sodium + Iris，1.14 以下为 OptiFine，随后继续安装光影）；次按钮“我有未知的光影加载器”仅对当前实例永久跳过检查；弱按钮“仍要安装”仅本次跳过、下次继续提示。其他已收录加载器只参与识别，不提供自动安装，不得静默当作已安装加载器。
 - 镜像下载失败后切换 Mojang 官方源时，界面必须明确提示并记录在任务信息中，禁止静默回退。
 - 实例可由用户手动安装、修复和启动；不同游戏目录可并行运行，同一共享目录同一时间只允许一个运行进程。
 - 实例页提供模组加载器安装卡片：用户选择当前实例与 Fabric / Forge / NeoForge，可填写指定版本或留空选择最新稳定版；原版缺失时先安装对应 Minecraft 版本，安装完成后才切换实例版本绑定。创建并安装实例时也可直接选择原版 / Fabric / Forge / NeoForge 与可选加载器版本，在同一任务中顺序完成原版与加载器安装。Forge 与 NeoForge 的官方安装器只在临时 stage 目录运行，不写用户真实 `launcher_profiles.json`，取消会终止安装器进程树并保持原实例绑定不变。
@@ -52,7 +53,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
 - 支持任务中心：下载与安装、Java 下载、全盘 Java 扫描、游戏启动和运行状态集中在独立页面；顶部以圆形进度环聚合总进度、百分比与字节数；任务中心可直接暂停 / 继续 / 取消下载、停止 Java 扫描或停止游戏进程，并按类别显示本次会话最近任务结果。
 - 支持 SHA-1 / SHA-256 / SHA-512 强制校验；CurseForge 旧文件仅在未提供 SHA-1 时使用官方返回的 MD5 回退校验，`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退保持统一。
-- 支持 Modrinth 模组、整合包、资源包与光影搜索、兼容版本筛选和安装：四类内容卡片都显示 Modrinth 项目图标，远程图片加载失败或缺少图标时退回首字符；模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，资源包写入 `resourcepacks`，光影写入 `shaderpacks`，全部复用统一多线程下载队列、哈希校验、暂停、继续与取消。
+- 支持 Modrinth 模组、整合包、资源包与光影搜索、兼容版本筛选和安装：四类内容卡片都显示 Modrinth 项目图标，远程图片加载失败或缺少图标时退回首字符；模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，资源包写入 `resourcepacks`，光影写入 `shaderpacks`，全部复用统一多线程下载队列、哈希校验、暂停、继续与取消。光影安装前还会检查目标实例是否具备受支持的光影加载器；选择“现在安装”时会通过 Modrinth 安装 Sodium + Iris（1.14+）或从 OptiFine 官方源下载 JAR 到 Forge `mods` 目录（1.14 以下），完成后继续安装光影；用户选择“我有未知的光影加载器”后通过实例级 `skip_shader_loader_check` 持久化，后续该实例不再弹窗。
 - 内核保留 CurseForge 官方 API 的模组与整合包搜索、安装适配、图标映射、自动合并与相关测试，但当前界面暂时移除 CurseForge 入口、API Key 设置和合并结果展示，避免向用户暴露尚未启用的内容源。
 - 内容安装只作用于当前选中的实例：模组与整合包要求识别到 Minecraft 版本和 Fabric / Forge / NeoForge / Quilt 加载器；资源包与光影只要求识别到 Minecraft 版本，不要求模组加载器，其中光影需要实例在游戏中自行启用 Iris 或 OptiFine。所有安装前都持有实例游戏目录独占锁，实例运行或锁被占用时拒绝写入，不触碰其他实例或未选中的游戏目录。
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现、用户手动指定 Java、全盘扫描 Java，以及按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载并安装 JDK。
@@ -103,6 +104,8 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - `crates/launcher-core/tests/loader_install.rs` 使用本地 Mock HTTP 覆盖 Fabric 版本选择、缺失 SHA-1 sidecar 校验、并行依赖下载与 profile 写入；加载器单元测试覆盖 Forge / NeoForge 版本映射、官方安装器 URL、安装 stage 导入、安装标记继承与 Forge 参数占位符展开。
 - `crates/launcher-core/tests/live_loader.rs` 提供手工执行的真实 Forge / NeoForge 官方安装器联网冒烟，需本机存在满足版本要求的 Java。
 - `crates/launcher-core/src/content.rs` 单元测试覆盖 Modrinth / CurseForge 自动合并、GitHub 与 Discord URL 规范化、严格作者/项目名匹配以及不满足条件时不合并。
+- `crates/launcher-core/src/shader_loader.rs` 单元测试覆盖 1.14+ / 1.14- 光影加载器规则、Fabric / Forge / NeoForge 模组元数据解析，以及 Sodium + Iris、Embeddium + Oculus、Rubidium + Oculus、OptiFine、ShadersMod 识别。
+- `crates/launcher-core/src/optifine.rs` 与 `tests/live_optifine.rs` 覆盖 OptiFine 官方版本列表解析、签名下载链接解析、JAR 完整性校验与真实下载冒烟。
 - `crates/launcher-core/tests/live_metadata.rs` 是手工执行的官方元数据联网冒烟测试。
 - 当前没有用户研究、客户案例、公开基准、外部评测或品牌素材；这些内容不得在后续工作中编造。
 

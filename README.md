@@ -11,7 +11,7 @@
 - 安装流水线：客户端、依赖库、natives、资源索引与资源对象、日志配置、Mojang 托管 Java Runtime。
 - 并行下载：文件级并发 + 大文件 HTTP Range 分片；默认 8 连接、16 MiB 起分片、8 MiB/片、单文件最多 4 片。
 - 可靠性：SHA-1 / SHA-256 / SHA-512 强制校验（CurseForge 旧文件缺少 SHA-1 时使用官方 MD5）、`.part` + sidecar 跨重启续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、带界面显式告警的镜像回退。
-- Modrinth 内容：搜索模组、整合包、资源包与光影，按当前实例的 Minecraft 版本筛选兼容版本；模组与整合包额外匹配 Fabric / Forge / NeoForge / Quilt 加载器，资源包与光影不要求模组加载器。四类内容卡片均显示项目图标，缺图或加载失败时退回首字符；文件复用统一多线程下载队列，模组写入 `mods`，整合包安全下载并校验 `.mrpack`，资源包写入 `resourcepacks`，光影写入 `shaderpacks`。
+- Modrinth 内容：搜索模组、整合包、资源包与光影，按当前实例的 Minecraft 版本筛选兼容版本；模组与整合包额外匹配 Fabric / Forge / NeoForge / Quilt 加载器，资源包与光影不要求模组加载器。四类内容卡片均显示项目图标，缺图或加载失败时退回首字符；文件复用统一多线程下载队列，模组写入 `mods`，整合包安全下载并校验 `.mrpack`，资源包写入 `resourcepacks`，光影写入 `shaderpacks`。安装光影前会检测实例加载器：1.14+ 按 Sodium + Iris 判断，并识别 Embeddium + Oculus、Rubidium + Oculus；1.14 以下按 OptiFine 判断，并识别 ShadersMod。未检测到时弹窗提供主按钮“现在安装”（自动安装 Sodium + Iris / OptiFine 后继续安装光影）、次按钮“我有未知的光影加载器”（当前实例永久跳过）和弱按钮“仍要安装”（仅本次跳过）。
 - CurseForge 内核：后端保留官方 API 搜索、整合包解析、图标映射与自动合并实现及测试，但当前界面暂时删除 CurseForge 入口、API Key 设置与合并展示，后续恢复时不需要重写内核。
 - Java：设置页选择或填写 Java 可执行文件/主目录，自动检测本机 Java，支持全盘扫描（带进度与取消）及下载 Java 8 / 17 / 21 / 25；下载按 GraalVM → Zulu → OpenJDK（Temurin）顺序显式回退，留空时按版本要求使用 Mojang Runtime 或系统 Java，Java 17 缺失时回退 Java 21。
 - 账户：Microsoft 正版 OAuth 2.0 Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector；离线账户支持 PNG 皮肤，并通过启动器管理的本地资源包生效。

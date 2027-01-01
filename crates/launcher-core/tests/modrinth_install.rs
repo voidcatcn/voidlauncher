@@ -294,3 +294,142 @@ async fn installs_resource_pack_and_shader_into_game_content_directories() {
     assert!(assets.iter().any(|asset| asset["kind"] == "resource_pack"));
     assert!(assets.iter().any(|asset| asset["kind"] == "shader"));
 }
+
+#[tokio::test]
+async fn installs_sodium_iris_and_shader_as_one_sequence() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let base_url = format!("http://{address}");
+    let sodium_bytes = b"sodium mod".to_vec();
+    let iris_bytes = b"iris mod".to_vec();
+    let shader_bytes = b"shader pack".to_vec();
+    let mut routes = HashMap::new();
+    routes.insert("/sodium.jar".into(), sodium_bytes.clone());
+    routes.insert("/iris.jar".into(), iris_bytes.clone());
+    routes.insert("/shader.zip".into(), shader_bytes.clone());
+    routes.insert(
+        "/v2/project/sodium-project/version".into(),
+        serde_json::to_vec(&serde_json::json!([{
+            "id": "sodium-version",
+            "name": "Sodium 1.0",
+            "version_number": "1.0",
+            "version_type": "release",
+            "game_versions": ["1.20.1"],
+            "loaders": ["fabric"],
+            "files": [{
+                "hashes": { "sha512": sha512_hex(&sodium_bytes) },
+                "url": format!("{base_url}/sodium.jar"),
+                "filename": "sodium-fabric-1.0.jar",
+                "primary": true,
+                "size": sodium_bytes.len()
+            }]
+        }]))
+        .expect("sodium version json"),
+    );
+    routes.insert(
+        "/v2/project/iris-project/version".into(),
+        serde_json::to_vec(&serde_json::json!([{
+            "id": "iris-version",
+            "name": "Iris 1.0",
+            "version_number": "1.0",
+            "version_type": "release",
+            "game_versions": ["1.20.1"],
+            "loaders": ["fabric"],
+            "files": [{
+                "hashes": { "sha512": sha512_hex(&iris_bytes) },
+                "url": format!("{base_url}/iris.jar"),
+                "filename": "iris-fabric-1.0.jar",
+                "primary": true,
+                "size": iris_bytes.len()
+            }]
+        }]))
+        .expect("iris version json"),
+    );
+    routes.insert(
+        "/v2/project/shader-project/version".into(),
+        serde_json::to_vec(&serde_json::json!([{
+            "id": "shader-version",
+            "name": "Shader 1.0",
+            "version_number": "1.0",
+            "version_type": "release",
+            "game_versions": ["1.20.1"],
+            "loaders": ["iris"],
+            "files": [{
+                "hashes": { "sha512": sha512_hex(&shader_bytes) },
+                "url": format!("{base_url}/shader.zip"),
+                "filename": "shader.zip",
+                "primary": true,
+                "size": shader_bytes.len()
+            }]
+        }]))
+        .expect("shader version json"),
+    );
+    let routes = Arc::new(routes);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                serve(stream, routes).await;
+            });
+        }
+    });
+
+    let network = NetworkService::new(
+        Endpoints {
+            modrinth_api_base: base_url,
+            ..Default::default()
+        },
+        false,
+    )
+    .expect("network");
+    let service = ModrinthService::new(network, DownloadOptions::default());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let content_root = temp.path().join("content");
+    let game_dir = temp.path().join("instance");
+    let request = |project_id: &str, title: &str| ContentInstallRequest {
+        project_id: project_id.into(),
+        project_title: title.into(),
+        layout: ContentLayout::isolated(&content_root, &game_dir),
+        minecraft_version: "1.20.1".into(),
+        loader: "Fabric".into(),
+    };
+
+    service
+        .install_mod(
+            request("sodium-project", "Sodium"),
+            DownloadControl::new(),
+            None,
+        )
+        .await
+        .expect("install Sodium");
+    service
+        .install_mod(
+            request("iris-project", "Iris"),
+            DownloadControl::new(),
+            None,
+        )
+        .await
+        .expect("install Iris");
+    let mut outcome = service
+        .install_shader(
+            request("shader-project", "Shader"),
+            DownloadControl::new(),
+            None,
+        )
+        .await
+        .expect("install shader");
+    outcome.downloaded_files += 2;
+
+    assert_eq!(outcome.downloaded_files, 3);
+    assert!(game_dir.join("mods/sodium-fabric-1.0.jar").is_file());
+    assert!(game_dir.join("mods/iris-fabric-1.0.jar").is_file());
+    assert!(game_dir.join("shaderpacks/shader.zip").is_file());
+    let mods: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(game_dir.join(".void-mods.json")).expect("mods marker"),
+    )
+    .expect("mods marker json");
+    assert_eq!(mods["mods"].as_array().expect("mod list").len(), 2);
+}
