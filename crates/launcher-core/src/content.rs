@@ -17,6 +17,7 @@ use crate::model::Checksum;
 pub const CURSEFORGE_API_KEY_ENTRY: &str = "content.curseforge.api-key";
 const MODS_MARKER: &str = ".void-mods.json";
 const MODPACK_MARKER: &str = ".void-modpack.json";
+const CONTENT_ASSETS_MARKER: &str = ".void-content-assets.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +82,8 @@ impl ContentSearchMode {
 pub enum ContentKind {
     Mod,
     Modpack,
+    ResourcePack,
+    Shader,
 }
 
 impl ContentKind {
@@ -88,6 +91,8 @@ impl ContentKind {
         match self {
             Self::Mod => "mod",
             Self::Modpack => "modpack",
+            Self::ResourcePack => "resourcepack",
+            Self::Shader => "shader",
         }
     }
 
@@ -95,6 +100,20 @@ impl ContentKind {
         match self {
             Self::Mod => "模组",
             Self::Modpack => "整合包",
+            Self::ResourcePack => "资源包",
+            Self::Shader => "光影",
+        }
+    }
+
+    pub fn requires_loader(self) -> bool {
+        matches!(self, Self::Mod | Self::Modpack)
+    }
+
+    pub fn install_directory(self) -> Option<&'static str> {
+        match self {
+            Self::ResourcePack => Some("resourcepacks"),
+            Self::Shader => Some("shaderpacks"),
+            Self::Mod | Self::Modpack => None,
         }
     }
 }
@@ -335,6 +354,21 @@ pub struct InstalledModpackRecord {
     pub installed_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledContentAssetRecord {
+    #[serde(default)]
+    pub source: ContentSource,
+    pub kind: ContentKind,
+    pub project_id: String,
+    pub project_title: String,
+    pub version_id: String,
+    pub version_name: String,
+    pub version_number: String,
+    pub filename: String,
+    pub minecraft_version: String,
+    pub installed_at: String,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ModsManifest {
     #[serde(default = "manifest_schema_version")]
@@ -348,6 +382,14 @@ struct ModpackManifest {
     schema_version: u32,
     #[serde(flatten)]
     pack: InstalledModpackRecord,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ContentAssetsManifest {
+    #[serde(default = "manifest_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    assets: Vec<InstalledContentAssetRecord>,
 }
 
 fn manifest_schema_version() -> u32 {
@@ -414,6 +456,40 @@ pub(crate) fn write_modpack_record(
         &serde_json::to_vec_pretty(&manifest)?,
     )
     .map_err(|error| CoreError::Other(format!("保存整合包记录失败：{error}")))
+}
+
+pub(crate) fn replace_content_asset_record(
+    layout: &ContentLayout,
+    record: InstalledContentAssetRecord,
+) -> Result<Option<String>> {
+    let marker_path = layout.game_dir().join(CONTENT_ASSETS_MARKER);
+    let mut manifest = load_manifest::<ContentAssetsManifest>(&marker_path).unwrap_or_default();
+    manifest.schema_version = manifest_schema_version();
+    let previous = manifest
+        .assets
+        .iter()
+        .find(|item| {
+            item.source == record.source
+                && item.kind == record.kind
+                && item.project_id == record.project_id
+        })
+        .map(|item| item.filename.clone());
+    manifest.assets.retain(|item| {
+        !(item.source == record.source
+            && item.kind == record.kind
+            && item.project_id == record.project_id)
+    });
+    manifest.assets.push(record);
+    manifest.assets.sort_by(|left, right| {
+        left.kind
+            .as_str()
+            .cmp(right.kind.as_str())
+            .then_with(|| left.source.as_str().cmp(right.source.as_str()))
+            .then_with(|| left.project_id.cmp(&right.project_id))
+    });
+    write_atomic(&marker_path, &serde_json::to_vec_pretty(&manifest)?)
+        .map_err(|error| CoreError::Other(format!("保存内容资源记录失败：{error}")))?;
+    Ok(previous)
 }
 
 pub(crate) fn validated_checksum(algorithm: &str, value: &str) -> Result<Checksum> {
@@ -541,6 +617,7 @@ pub(crate) fn safe_cache_segment(value: &str) -> String {
 pub(crate) fn is_protected_content_path(path: &Path) -> bool {
     path == Path::new(MODS_MARKER)
         || path == Path::new(MODPACK_MARKER)
+        || path == Path::new(CONTENT_ASSETS_MARKER)
         || path == Path::new(".void-launcher.lock")
 }
 
@@ -768,6 +845,53 @@ mod tests {
         assert_eq!(
             normalize_discord_server("https://discord.com/channels/123/456"),
             Some("guild:123".into())
+        );
+    }
+
+    #[test]
+    fn replaces_asset_records_per_kind_and_project() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let layout =
+            ContentLayout::isolated(temp.path().join("content"), temp.path().join("instance"));
+        let record =
+            |kind: ContentKind, project_id: &str, filename: &str| InstalledContentAssetRecord {
+                source: ContentSource::Modrinth,
+                kind,
+                project_id: project_id.into(),
+                project_title: project_id.into(),
+                version_id: "version".into(),
+                version_name: "Version".into(),
+                version_number: "1.0".into(),
+                filename: filename.into(),
+                minecraft_version: "1.20.1".into(),
+                installed_at: "2026-01-01T00:00:00Z".into(),
+            };
+
+        replace_content_asset_record(
+            &layout,
+            record(ContentKind::ResourcePack, "pack", "old.zip"),
+        )
+        .expect("insert resource pack");
+        replace_content_asset_record(&layout, record(ContentKind::Shader, "shader", "shader.zip"))
+            .expect("insert shader");
+        let previous = replace_content_asset_record(
+            &layout,
+            record(ContentKind::ResourcePack, "pack", "new.zip"),
+        )
+        .expect("replace resource pack");
+        assert_eq!(previous.as_deref(), Some("old.zip"));
+
+        let manifest =
+            load_manifest::<ContentAssetsManifest>(&layout.game_dir().join(CONTENT_ASSETS_MARKER))
+                .expect("asset manifest");
+        assert_eq!(manifest.assets.len(), 2);
+        assert!(manifest.assets.iter().any(|asset| {
+            asset.kind == ContentKind::ResourcePack && asset.filename == "new.zip"
+        }));
+        assert!(
+            manifest.assets.iter().any(|asset| {
+                asset.kind == ContentKind::Shader && asset.filename == "shader.zip"
+            })
         );
     }
 

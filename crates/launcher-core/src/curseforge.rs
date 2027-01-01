@@ -26,7 +26,9 @@ use crate::network::NetworkService;
 
 const MINECRAFT_GAME_ID: &str = "432";
 const MOD_CLASS_ID: &str = "6";
+const RESOURCE_PACK_CLASS_ID: &str = "12";
 const MODPACK_CLASS_ID: &str = "4471";
+const SHADER_CLASS_ID: &str = "6552";
 const MOD_MANIFEST_FILE: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const BATCH_FILE_LIMIT: usize = 50;
@@ -426,6 +428,8 @@ impl CurseForgeService {
         let class_id = match kind {
             ContentKind::Mod => MOD_CLASS_ID,
             ContentKind::Modpack => MODPACK_CLASS_ID,
+            ContentKind::ResourcePack => RESOURCE_PACK_CLASS_ID,
+            ContentKind::Shader => SHADER_CLASS_ID,
         };
         {
             let mut pairs = url.query_pairs_mut();
@@ -441,7 +445,9 @@ impl CurseForgeService {
             }
             if let Some(version) = minecraft_version.filter(|value| !value.trim().is_empty()) {
                 pairs.append_pair("gameVersion", version.trim());
-                if let Some(loader_type) = loader.and_then(curseforge_loader_type) {
+                if kind.requires_loader()
+                    && let Some(loader_type) = loader.and_then(curseforge_loader_type)
+                {
                     pairs.append_pair("modLoaderType", &loader_type.to_string());
                 }
             }
@@ -568,13 +574,14 @@ impl CurseForgeService {
                 version_id: version_id.clone(),
                 version_name: version_name.clone(),
                 version_number,
-                filename,
+                filename: filename.clone(),
                 minecraft_version: request.minecraft_version,
                 loader: request.loader,
                 installed_at: Utc::now().to_rfc3339(),
             },
         )?;
         if let Some(previous) = previous
+            && previous != filename
             && let Ok(previous_name) = safe_filename(&previous)
         {
             let old_path = mods_dir.join(previous_name);

@@ -169,3 +169,128 @@ async fn installs_modpack_with_verified_files_and_client_overrides() {
     );
     assert!(game_dir.join(".void-modpack.json").is_file());
 }
+
+#[tokio::test]
+async fn installs_resource_pack_and_shader_into_game_content_directories() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let base_url = format!("http://{address}");
+    let resource_pack_bytes = b"resource pack archive".to_vec();
+    let shader_bytes = b"shader pack archive".to_vec();
+    let mut routes = HashMap::new();
+    routes.insert("/resourcepack.zip".into(), resource_pack_bytes.clone());
+    routes.insert("/shader.zip".into(), shader_bytes.clone());
+    routes.insert(
+        "/v2/project/test-resource-pack/version".into(),
+        serde_json::to_vec(&serde_json::json!([{
+            "id": "resource-version",
+            "name": "Resource Pack 1.0",
+            "version_number": "1.0",
+            "version_type": "release",
+            "game_versions": ["1.20.1"],
+            "loaders": ["minecraft"],
+            "files": [{
+                "hashes": { "sha512": sha512_hex(&resource_pack_bytes) },
+                "url": format!("{base_url}/resourcepack.zip"),
+                "filename": "test-resource-pack.zip",
+                "primary": true,
+                "size": resource_pack_bytes.len()
+            }]
+        }]))
+        .expect("resource pack version json"),
+    );
+    routes.insert(
+        "/v2/project/test-shader/version".into(),
+        serde_json::to_vec(&serde_json::json!([{
+            "id": "shader-version",
+            "name": "Shader 1.0",
+            "version_number": "1.0",
+            "version_type": "release",
+            "game_versions": ["1.20.1"],
+            "loaders": ["iris", "optifine"],
+            "files": [{
+                "hashes": { "sha512": sha512_hex(&shader_bytes) },
+                "url": format!("{base_url}/shader.zip"),
+                "filename": "test-shader.zip",
+                "primary": true,
+                "size": shader_bytes.len()
+            }]
+        }]))
+        .expect("shader version json"),
+    );
+    let routes = Arc::new(routes);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                serve(stream, routes).await;
+            });
+        }
+    });
+
+    let network = NetworkService::new(
+        Endpoints {
+            modrinth_api_base: base_url,
+            ..Default::default()
+        },
+        false,
+    )
+    .expect("network");
+    let service = ModrinthService::new(network, DownloadOptions::default());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let content_root = temp.path().join("content");
+    let game_dir = temp.path().join("instance");
+
+    let resource_outcome = service
+        .install_resource_pack(
+            ContentInstallRequest {
+                project_id: "test-resource-pack".into(),
+                project_title: "Test Resource Pack".into(),
+                layout: ContentLayout::isolated(&content_root, &game_dir),
+                minecraft_version: "1.20.1".into(),
+                loader: String::new(),
+            },
+            DownloadControl::new(),
+            None,
+        )
+        .await
+        .expect("install resource pack");
+    assert_eq!(resource_outcome.downloaded_files, 1);
+    assert_eq!(
+        std::fs::read(game_dir.join("resourcepacks/test-resource-pack.zip"))
+            .expect("resource pack"),
+        resource_pack_bytes
+    );
+
+    let shader_outcome = service
+        .install_shader(
+            ContentInstallRequest {
+                project_id: "test-shader".into(),
+                project_title: "Test Shader".into(),
+                layout: ContentLayout::isolated(&content_root, &game_dir),
+                minecraft_version: "1.20.1".into(),
+                loader: String::new(),
+            },
+            DownloadControl::new(),
+            None,
+        )
+        .await
+        .expect("install shader");
+    assert_eq!(shader_outcome.downloaded_files, 1);
+    assert_eq!(
+        std::fs::read(game_dir.join("shaderpacks/test-shader.zip")).expect("shader"),
+        shader_bytes
+    );
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(game_dir.join(".void-content-assets.json")).expect("asset marker"),
+    )
+    .expect("asset marker json");
+    let assets = manifest["assets"].as_array().expect("asset list");
+    assert_eq!(assets.len(), 2);
+    assert!(assets.iter().any(|asset| asset["kind"] == "resource_pack"));
+    assert!(assets.iter().any(|asset| asset["kind"] == "shader"));
+}

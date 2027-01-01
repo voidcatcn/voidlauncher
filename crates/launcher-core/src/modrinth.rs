@@ -11,10 +11,10 @@ use zip::ZipArchive;
 
 use crate::content::{
     ContentInstallOutcome, ContentInstallRequest, ContentKind, ContentProject, ContentSearchResult,
-    ContentSource, InstalledModRecord, InstalledModpackRecord, extract_archive_overrides,
-    fallback_title, is_protected_content_path, lock_game_directory, replace_mod_record,
-    safe_cache_segment, safe_filename, safe_relative_path, validated_checksum,
-    write_modpack_record,
+    ContentSource, InstalledContentAssetRecord, InstalledModRecord, InstalledModpackRecord,
+    extract_archive_overrides, fallback_title, is_protected_content_path, lock_game_directory,
+    replace_content_asset_record, replace_mod_record, safe_cache_segment, safe_filename,
+    safe_relative_path, validated_checksum, write_modpack_record,
 };
 use crate::discovery::resolve_minecraft_version;
 use crate::download::{
@@ -48,15 +48,19 @@ pub fn resolve_instance_minecraft_version(
 fn select_compatible_version<'a>(
     versions: &'a [ApiVersion],
     minecraft_version: &str,
-    loader: &str,
+    loader: Option<&str>,
 ) -> Option<&'a ApiVersion> {
-    let loader = normalize_modrinth_loader(loader)?;
+    let required_loader = match loader {
+        Some(loader) => Some(normalize_modrinth_loader(loader)?),
+        None => None,
+    };
     let matches = |version: &&ApiVersion| {
         version
             .game_versions
             .iter()
             .any(|value| value == minecraft_version)
-            && version.loaders.iter().any(|value| value == loader)
+            && required_loader
+                .is_none_or(|loader| version.loaders.iter().any(|value| value == loader))
             && !version.files.is_empty()
     };
     versions
@@ -381,11 +385,42 @@ mod tests {
                 ],
             },
         ];
-        let selected =
-            select_compatible_version(&versions, "1.20.1", "Fabric").expect("compatible version");
+        let selected = select_compatible_version(&versions, "1.20.1", Some("Fabric"))
+            .expect("compatible version");
         assert_eq!(selected.id, "release");
         let file = select_primary_file(&selected.files, true).expect("pack file");
         assert_eq!(file.filename, "pack-release.mrpack");
+    }
+
+    #[test]
+    fn selects_resource_and_shader_versions_without_mod_loader_matching() {
+        let versions = vec![
+            ApiVersion {
+                id: "resource".into(),
+                name: "Resource".into(),
+                version_number: "1".into(),
+                version_type: "release".into(),
+                game_versions: vec!["1.20.1".into()],
+                loaders: vec!["minecraft".into()],
+                files: vec![test_file("resource.zip", true)],
+            },
+            ApiVersion {
+                id: "shader".into(),
+                name: "Shader".into(),
+                version_number: "1".into(),
+                version_type: "release".into(),
+                game_versions: vec!["1.20.1".into()],
+                loaders: vec!["iris".into(), "optifine".into()],
+                files: vec![test_file("shader.zip", true)],
+            },
+        ];
+        assert_eq!(
+            select_compatible_version(&versions, "1.20.1", None)
+                .expect("resource/shader version")
+                .id,
+            "resource"
+        );
+        assert!(select_compatible_version(&versions, "1.20.1", Some("Fabric")).is_none());
     }
 
     #[test]
@@ -474,7 +509,9 @@ impl ModrinthService {
         if let Some(version) = minecraft_version.filter(|value| !value.trim().is_empty()) {
             facets.push(format!("versions:{}", version.trim()));
         }
-        if let Some(loader) = loader.and_then(normalize_modrinth_loader) {
+        if kind.requires_loader()
+            && let Some(loader) = loader.and_then(normalize_modrinth_loader)
+        {
             facets.push(format!("categories:{loader}"));
         }
         let facets_json = serde_json::to_string(
@@ -552,7 +589,7 @@ impl ModrinthService {
         let versions = self.fetch_versions(&request.project_id).await?;
         control.wait_active().await?;
         let selected =
-            select_compatible_version(&versions, &request.minecraft_version, &request.loader)
+            select_compatible_version(&versions, &request.minecraft_version, Some(&request.loader))
                 .ok_or_else(|| {
                     CoreError::Other(format!(
                         "Modrinth 没有找到适配 Minecraft {} / {} 的版本",
@@ -592,13 +629,14 @@ impl ModrinthService {
                 version_id: version_id.clone(),
                 version_name: version_name.clone(),
                 version_number,
-                filename,
+                filename: filename.clone(),
                 minecraft_version: request.minecraft_version,
                 loader: request.loader,
                 installed_at: Utc::now().to_rfc3339(),
             },
         )?;
         if let Some(previous) = previous
+            && previous != filename
             && let Ok(previous_name) = safe_filename(&previous)
         {
             let old_path = mods_dir.join(previous_name);
@@ -618,6 +656,118 @@ impl ModrinthService {
         })
     }
 
+    pub async fn install_resource_pack(
+        &self,
+        request: ContentInstallRequest,
+        control: DownloadControl,
+        events: Option<mpsc::UnboundedSender<DownloadEvent>>,
+    ) -> Result<ContentInstallOutcome> {
+        self.install_asset(request, ContentKind::ResourcePack, control, events)
+            .await
+    }
+
+    pub async fn install_shader(
+        &self,
+        request: ContentInstallRequest,
+        control: DownloadControl,
+        events: Option<mpsc::UnboundedSender<DownloadEvent>>,
+    ) -> Result<ContentInstallOutcome> {
+        self.install_asset(request, ContentKind::Shader, control, events)
+            .await
+    }
+
+    async fn install_asset(
+        &self,
+        request: ContentInstallRequest,
+        kind: ContentKind,
+        control: DownloadControl,
+        events: Option<mpsc::UnboundedSender<DownloadEvent>>,
+    ) -> Result<ContentInstallOutcome> {
+        let directory = kind.install_directory().ok_or_else(|| {
+            CoreError::UnsupportedMetadata(format!("{}不支持单文件安装", kind.label()))
+        })?;
+        let _lock = lock_game_directory(&request.layout)?;
+        control.wait_active().await?;
+        let versions = self.fetch_versions(&request.project_id).await?;
+        control.wait_active().await?;
+        let selected = select_compatible_version(&versions, &request.minecraft_version, None)
+            .ok_or_else(|| {
+                CoreError::Other(format!(
+                    "Modrinth 没有找到适配 Minecraft {} 的{}版本",
+                    request.minecraft_version,
+                    kind.label()
+                ))
+            })?;
+        let file = select_primary_file(&selected.files, false).cloned()?;
+        let fallback = format!(
+            "{}-{}.zip",
+            safe_cache_segment(&request.project_id),
+            safe_cache_segment(&selected.id)
+        );
+        let filename = safe_filename(&file.filename).unwrap_or(fallback);
+        let asset_dir = request.layout.game_dir().join(directory);
+        let destination = asset_dir.join(&filename);
+        let category = match kind {
+            ContentKind::ResourcePack => DownloadCategory::ResourcePack,
+            ContentKind::Shader => DownloadCategory::Shader,
+            ContentKind::Mod | ContentKind::Modpack => {
+                unreachable!(
+                    "single-file asset installation only supports resource packs and shaders"
+                )
+            }
+        };
+        let download = api_file_request(
+            format!("{}:{}:{}", kind.as_str(), request.project_id, selected.id),
+            &file,
+            destination,
+            category,
+        )?;
+        let version_id = selected.id.clone();
+        let version_name = selected.name.clone();
+        let version_number = selected.version_number.clone();
+
+        self.downloader
+            .download_all(vec![download], control.clone(), events)
+            .await?;
+        control.wait_active().await?;
+
+        let previous = replace_content_asset_record(
+            &request.layout,
+            InstalledContentAssetRecord {
+                source: ContentSource::Modrinth,
+                kind,
+                project_id: request.project_id.clone(),
+                project_title: fallback_title(&request.project_title, &request.project_id),
+                version_id: version_id.clone(),
+                version_name: version_name.clone(),
+                version_number,
+                filename: filename.clone(),
+                minecraft_version: request.minecraft_version,
+                installed_at: Utc::now().to_rfc3339(),
+            },
+        )?;
+        if let Some(previous) = previous
+            && previous != filename
+            && let Ok(previous_name) = safe_filename(&previous)
+        {
+            let old_path = asset_dir.join(previous_name);
+            if old_path.is_file() {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+
+        let outcome_fallback = format!("Modrinth {}", kind.label());
+        Ok(ContentInstallOutcome {
+            source: ContentSource::Modrinth,
+            project_id: request.project_id,
+            project_title: fallback_title(&request.project_title, &outcome_fallback),
+            version_id,
+            version_name,
+            downloaded_files: 1,
+            extracted_overrides: 0,
+        })
+    }
+
     pub async fn install_modpack(
         &self,
         request: ContentInstallRequest,
@@ -629,7 +779,7 @@ impl ModrinthService {
         let versions = self.fetch_versions(&request.project_id).await?;
         control.wait_active().await?;
         let selected =
-            select_compatible_version(&versions, &request.minecraft_version, &request.loader)
+            select_compatible_version(&versions, &request.minecraft_version, Some(&request.loader))
                 .ok_or_else(|| {
                     CoreError::Other(format!(
                         "Modrinth 没有找到适配 Minecraft {} / {} 的整合包版本",

@@ -8,11 +8,11 @@ adaptive
 
 ## Users
 
-主要用户是希望在桌面环境中直接控制版本、账户、模组、整合包和游戏目录的 Minecraft Java Edition 玩家。他们使用 Windows、macOS 或 Linux，并希望可靠地安装和启动游戏，而不是把控制权完全交给一体化启动器。
+主要用户是希望在桌面环境中直接控制版本、账户、模组、整合包、资源包、光影和游戏目录的 Minecraft Java Edition 玩家。他们使用 Windows、macOS 或 Linux，并希望可靠地安装和启动游戏，而不是把控制权完全交给一体化启动器。
 
 ## Product Purpose
 
-Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraft Java Edition 原版正式版和快照版，支持安装 Fabric、Forge 与 NeoForge 加载器，当前界面从 Modrinth 官方 API 安装兼容的模组和整合包并显示项目图标；CurseForge 内核适配暂时保留但不在界面暴露。成功意味着用户能够清楚看到下载、校验和安装状态，并在失败、重启或网络异常后恢复，而不是面对不可解释的黑盒结果。
+Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraft Java Edition 原版正式版和快照版，支持安装 Fabric、Forge 与 NeoForge 加载器，当前界面从 Modrinth 官方 API 安装兼容的模组、整合包、资源包和光影并显示项目图标；CurseForge 内核适配暂时保留但不在界面暴露。成功意味着用户能够清楚看到下载、校验和安装状态，并在失败、重启或网络异常后恢复，而不是面对不可解释的黑盒结果。
 
 ## Positioning
 
@@ -52,9 +52,9 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - 支持多线程文件级下载，并对大文件使用 HTTP Range 分片；默认参数为 8 个全局连接、16 MiB 分片阈值、8 MiB/分片、单文件最多 4 个分片，服务端不支持 Range 时降级单流。
 - 支持任务中心：下载与安装、Java 下载、全盘 Java 扫描、游戏启动和运行状态集中在独立页面；顶部以圆形进度环聚合总进度、百分比与字节数；任务中心可直接暂停 / 继续 / 取消下载、停止 Java 扫描或停止游戏进程，并按类别显示本次会话最近任务结果。
 - 支持 SHA-1 / SHA-256 / SHA-512 强制校验；CurseForge 旧文件仅在未提供 SHA-1 时使用官方返回的 MD5 回退校验，`.part` 与 sidecar 续传、ETag / Last-Modified 条件续传、429/5xx 退避重试、暂停、继续、取消和带显式告警的镜像回退保持统一。
-- 支持 Modrinth 模组与整合包搜索、兼容版本筛选和安装：模组与整合包卡片显示 Modrinth 项目图标，远程图片加载失败或缺少图标时退回首字符；模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，复用统一多线程下载队列、哈希校验、暂停、继续与取消。
+- 支持 Modrinth 模组、整合包、资源包与光影搜索、兼容版本筛选和安装：四类内容卡片都显示 Modrinth 项目图标，远程图片加载失败或缺少图标时退回首字符；模组写入当前实例的 `mods` 目录，整合包安全解析 `.mrpack`、下载整合包内文件并解压 `overrides` / `client-overrides`，资源包写入 `resourcepacks`，光影写入 `shaderpacks`，全部复用统一多线程下载队列、哈希校验、暂停、继续与取消。
 - 内核保留 CurseForge 官方 API 的模组与整合包搜索、安装适配、图标映射、自动合并与相关测试，但当前界面暂时移除 CurseForge 入口、API Key 设置和合并结果展示，避免向用户暴露尚未启用的内容源。
-- 内容安装只作用于当前选中的 Fabric / Forge / NeoForge / Quilt 实例，安装前校验 Minecraft 版本与加载器依赖；实例运行或独占锁被占用时拒绝写入，不触碰其他实例或未选中的游戏目录。
+- 内容安装只作用于当前选中的实例：模组与整合包要求识别到 Minecraft 版本和 Fabric / Forge / NeoForge / Quilt 加载器；资源包与光影只要求识别到 Minecraft 版本，不要求模组加载器，其中光影需要实例在游戏中自行启用 Iris 或 OptiFine。所有安装前都持有实例游戏目录独占锁，实例运行或锁被占用时拒绝写入，不触碰其他实例或未选中的游戏目录。
 - 支持 Mojang 托管 Java Runtime、系统 Java 发现、用户手动指定 Java、全盘扫描 Java，以及按 GraalVM → Zulu → OpenJDK（Temurin）顺序下载并安装 JDK。
 - 账户令牌与后端保留的 CurseForge API Key 写入系统凭据库；凭据库不可用时只保留当前会话，不写明文，也支持 `CURSEFORGE_API_KEY` 环境变量；当前界面不提供 CurseForge Key 配置入口。
 - 支持 Microsoft OAuth Authorization Code + PKCE、离线账户、Yggdrasil / authlib-injector。
@@ -65,7 +65,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 
 首版明确边界：
 
-- Quilt 加载器本体的下载安装不在当前范围内；启动器仍会识别并按本机现有元数据启动已有 Quilt 实例，也可向其中安装兼容的 Modrinth 模组与整合包，缺少运行文件时明确报错。
+- Quilt 加载器本体的下载安装不在当前范围内；启动器仍会识别并按本机现有元数据启动已有 Quilt 实例，也可向其中安装兼容的 Modrinth 模组、整合包、资源包与光影，缺少运行文件时明确报错。
 - `old_beta` 与 `old_alpha` 旧版本不在首版范围内。
 - 首版不包含启动器自更新、新闻流与遥测；界面内容源暂时只接 Modrinth 官方 API，CurseForge 后端实现保留但暂不暴露，也不在内容源之间静默回退。
 - 不提供动态插件 ABI；扩展点保持为编译期 trait：`VersionResolver`、`ArtifactSource`、`AuthProvider`、`JavaProvider`、`LaunchHook`。
@@ -98,7 +98,7 @@ Void Launcher 负责可靠地解析、下载、校验、安装并启动 Minecraf
 - `crates/launcher-platform`：跨平台目录、凭据库、锁、进程树、Java 探测和系统信息边界。
 - `crates/launcher-app`：GPUI + gpui-kit 桌面界面与线程间事件桥。
 - 自动化测试与本地 Mock HTTP 夹具覆盖下载分片、Range 降级、续传、重试、暂停取消、校验失败、Microsoft 刷新链、Yggdrasil、安装计划、Java Runtime、natives 与启动参数。
-- `crates/launcher-core/tests/modrinth_install.rs` 覆盖 `.mrpack` 索引、SHA-512 校验、文件下载、实例锁与 `client-overrides` 优先级；`live_modrinth.rs` 提供手工执行的真实 Modrinth 搜索与模组下载冒烟。
+- `crates/launcher-core/tests/modrinth_install.rs` 覆盖 `.mrpack` 索引、SHA-512 校验、资源包与光影目录安装、内容安装记录、实例锁与 `client-overrides` 优先级；`live_modrinth.rs` 提供手工执行的真实 Modrinth 搜索及模组、资源包、光影下载冒烟。
 - `crates/launcher-core/tests/curseforge_install.rs` 覆盖 CurseForge API Key 请求头、搜索、模组安装、整合包 `manifest.json`、批量文件查询、覆盖目录与缺少 Key 的失败路径；`live_curseforge.rs` 提供需设置 `CURSEFORGE_API_KEY` 的联网冒烟。
 - `crates/launcher-core/tests/loader_install.rs` 使用本地 Mock HTTP 覆盖 Fabric 版本选择、缺失 SHA-1 sidecar 校验、并行依赖下载与 profile 写入；加载器单元测试覆盖 Forge / NeoForge 版本映射、官方安装器 URL、安装 stage 导入、安装标记继承与 Forge 参数占位符展开。
 - `crates/launcher-core/tests/live_loader.rs` 提供手工执行的真实 Forge / NeoForge 官方安装器联网冒烟，需本机存在满足版本要求的 Java。

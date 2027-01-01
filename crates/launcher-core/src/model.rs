@@ -269,6 +269,8 @@ pub enum DownloadCategory {
     Asset,
     Mod,
     Modpack,
+    ResourcePack,
+    Shader,
     Loader,
     AuthlibInjector,
     Other,
@@ -287,6 +289,7 @@ impl DownloadCategory {
             Self::Asset => 40,
             Self::Mod => 45,
             Self::Modpack => 46,
+            Self::ResourcePack | Self::Shader => 47,
             Self::Other => 50,
         }
     }
